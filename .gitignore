@@ -1,0 +1,5 @@
+build/
+*.log
+*.mem
+*.tmp
+.DS_Store
