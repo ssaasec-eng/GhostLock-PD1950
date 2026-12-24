@@ -6,6 +6,24 @@
 
 > 仅支持表中所列精确固件/构建。其他构建请按 [docs/TECHNICAL.md](docs/TECHNICAL.md) 重新标定；硬套偏移可能直接重启设备。
 
+## SukiSU 模块一键 PoC（当前进度）
+
+在原始 GhostLock 内核域 root PoC 之上，本仓库已追加从普通 adb shell 一键加载 SukiSU PD1950 模块并取得 **shell 域 root** 的脚本与固定 payload：
+
+```powershell
+cd E:\workspace\nex3s_ksu\repo
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run_sukisu.ps1 -Adb D:\adb\adb.exe
+```
+
+成功终点：
+
+```text
+echo id | /data/local/tmp/ksud debug su
+uid=0(root) gid=0(root) groups=0(root) context=u:r:shell:s0
+```
+
+该脚本会校验 payload 哈希、部署 GhostLock/handoff/ksud/模块、等待 `kernelsu ... - Live`、执行并验证 `ksud debug su`；失败自动重启重试。详见 [docs/SUKISU_POC.md](docs/SUKISU_POC.md) 与 [docs/HANDOFF.md](docs/HANDOFF.md)。当前尚未打通标准 `su -c id`、`u:r:ksu:s0` 域或 SukiSU 管理器 UI。
+
 ## 已验证目标
 
 | 项 | 值 |

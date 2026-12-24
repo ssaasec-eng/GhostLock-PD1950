@@ -1,4 +1,6 @@
 build/
+lkm/sukisu/out/
+lkm/sukisu/kernelsu-alioth-v3.0.0.ko
 *.log
 *.mem
 *.tmp

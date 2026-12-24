@@ -1,6 +1,7 @@
 #pragma once
 #define OFF_INIT_TASK             0x239e900ULL
 #define OFF_INIT_CRED             0x23b6d30ULL
+#define OFF_SIG_ENFORCE           0x23ecc18ULL  /* static bool sig_enforce = true */
 #define OFF_PERF_PARANOID         0x238e284ULL
 #define OFF_SELINUX_STATE         0x1d32b68ULL
 #define OFF_RND_VA_SPACE          0x238e398ULL
