@@ -1,128 +1,261 @@
-# vivo NEX 3S (PD1950) SukiSU / KernelSU 交接文档
+# vivo NEX 3S (PD1950) SukiSU / KernelSU 完整交接文档
 
-更新时间：2026-12-24 11:22 (CST)
+更新时间：2026-12-25 00:48 (CST)
 
-## 1. 目标与当前结论
+本文档是当前有效版本，覆盖旧的中间过程记录。设备为 **vivo NEX 3S / V1950A / PD1950，Android 10，内核 `4.19.81-perf+` #1 SMP PREEMPT Mon Apr 28 00:30:56 CST 2025 aarch64**，操作只针对这一精确固件/内核。
 
-目标：在 vivo NEX 3S（PD1950 / V1950A，Android 10，内核 `4.19.81-perf+`）上让 SukiSU v3.0.0 内核模块加载完成，使 SukiSU 管理器可识别内核并最终让 `su -c id` 返回 uid 0。
+## 1. 目标、当前结论和边界
 
-**当前结论：目标尚未完成。**
+原始目标：让 SukiSU v3.0.0 内核模块加载完成，让 SukiSU 管理器识别内核，并最终让 `su -c id` 返回 uid 0。
 
-已经打通的关键能力：
+**已验证到当前进度的结论：**
 
-- 原版 GhostLock `gl12_nex fullroot` 在设备健康时可取得 uid 0 进程；
-- LD_PRELOAD 可截获第一阶段并完成 `init_cred.security` 指向伪造 `task_security_struct`；
-- 原版 `fullroot` 的 `real_cred`/`cred` 可随后取得真正 uid 0；
-- 自定义 `pause()` 覆盖可接管 root 进程；
-- 通过 eBPF raw tracepoint + `bpf_probe_read` 已实现任意内核读；
-- 已用 BPF array map value 构造合法 fake `inode_security_struct`；
-- 已实测用 GhostLock 覆盖打开文件 inode 的 `i_security` 指针，使 `finit_module` 从 SELinux `EACCES(13)` 变为签名 `ENOKEY(126)`；
-- 已实测用 GhostLock collateral 写将 `sig_enforce` 从 1 清 0；
-- 已实测 `finit_module` 可把 `kernelsu.ko` 加载到 `/proc/modules`；
-- 已实测模块在 `stop_at=21` 时正常返回并显示 `Live`；
-- 已把完整 init 的挂起定位到 `apply_kernelsu_rules()` 前段；
-- 已构建绕过 `apply_kernelsu_rules()` 的诊断模块，但因 root 链不稳定，尚未成功验证该绕过版完整返回 `Live`。
+- SukiSU PD1950 模块可以在一次 boot 内加载到 `Live`，初始化到 `KSTEP(44)` 并返回成功。
+- `ksud` 3.0.0 已能通过内核 tracepoint 安装的驱动 fd 识别内核：`debug version` / `debug info` 正常返回 `version: 30000`、`uapi_version: 6`、`lkm: true`、`late_load: true`。
+- `ksud debug su` 和 `exec -a su /data/local/tmp/sutool -c id` 均实测得到真正的 `uid=0 euid=0`，但 SELinux 上下文是 **`u:r:shell:s0`**（shell 域 root），不是 `u:r:ksu:s0`。
+- 从普通 adb shell 到 shell 域 root 的流程已做成一键 PoC，从干净 reboot 实测通过；入口是 `repo/scripts/run_sukisu.ps1`。
+- 已提交 Git commit：`588b811 Add PD1950 SukiSU one-click PoC reaching shell-domain root`。
 
-未完成：
+**尚未完成，不能误报：**
 
-- 同一次 boot 内同时命中 `ACTUAL + 原版 fullroot + sig_enforce=0 + inode i_security 覆写` 的概率很低；
-- `apply_kernelsu_rules()` 挂起根因尚未完全定位；
-- 绕过版模块尚未验证完整 init；
-- `ksud`、SukiSU 管理器、`su -c id` 均未验证成功。
-
-当前工作重心已经切换到路线一：利用已取得 root 权限时的内核漏洞获得确定性任意写，替代高方差的 post-root GhostLock 写。
+1. **字面意义的 `su -c id` 不可用**：`/system/bin/su` 不存在；SukiSU 的 `/system/bin/su → /data/adb/ksud` sucompat dispatcher 未安装，因为无法安全修补 `sys_call_table`。`/data/local/tmp/su` 路径也被 vendor SELinux 拒绝。
+2. **SukiSU 管理器 UI 启动即 SIGABRT**（`Fatal signal 6`）；即使 `/data/adb/ksud` 已写入仍存在。原因是启动期 native/运行时路径，未拿到有效后堆栈。
+3. **没有 `u:r:ksu:s0`**：`apply_kernelsu_rules()` 仍是 bypass，live SELinux policy 里没有 `ksu` / `ksu_file` 类型；内置 root profile 的 SELinux 域被设为 `u:r:shell:s0`，以绕过 `u:r:init:s0` / `vendor_init` 下执行白名单和输出限制。
+4. 当前 root 不能访问 `/data/adb`（shell 域受限），所以已安装的 `/data/adb/ksud` 不保证可复用或跨重启持久化。
+5. 最终模块保留 `ksu_mark_progress()` / `msleep()` 诊断进度标记，启动时会改写 `/proc/sys/kernel/perf_event_paranoid` 为进度码，且 init 会多花几十秒，不是清理后的生产版本。
+6. 本阶段没有进行、也不会包含任何 devinfo 分区读取或刷写操作。
 
 ## 2. 设备与环境
 
-- 设备：vivo NEX 3S，型号 V1950A / PD1950
-- adb 序列号：`fe07f865`
-- Android 10，内核 `4.19.81-perf+`，aarch64
-- 设备有时重启/掉线较慢，可能 1–3 分钟才重新枚举
-- 工作目录：`E:\workspace\nex3s_ksu`
-- 旧工作区：`E:\workspace\nex3s\work`（`Image.raw`、`config`、`symbols_addressed.json`、`kallsyms_full.json`、`relocs.json`、`plat_sepolicy.cil`、`vendor_sepolicy.cil` 等）
-- adb 可执行文件：**统一使用 `D:\adb\adb.exe`**。PATH 中可能有另一版 adb，混用会导致 `protocol fault` / server 冲突。
-- NDK clang：
+| 项 | 值 |
+|---|---|
+| 设备 | vivo NEX 3S，型号 V1950A / PD1950 |
+| adb 序列号 | `fe07f865` |
+| 系统 | Android 10 |
+| 内核 | `4.19.81-perf+ #1 SMP PREEMPT Mon Apr 28 00:30:56 CST 2025 aarch64` |
+| 固件 | `PD1950_A_7.9.35` |
+| 工作目录 | `E:\workspace\nex3s_ksu` |
+| 旧参考工作区 | `E:\workspace\nex3s\work`（Image、config、kallsyms、relocs、policy CIL 等） |
+| adb | 统一用 `D:\adb\adb.exe`，避免混用 PATH 里另一版 adb 导致 protocol fault |
+| NDK clang | `E:\workspace\nex3s\work\toolchain\android-ndk-r29\toolchains\llvm\prebuilt\windows-x86_64\bin\aarch64-linux-android29-clang.cmd` |
+
+设备侧统一目录：`/data/local/tmp`。主要文件：
 
 ```text
-E:\workspace\nex3s\work\toolchain\android-ndk-r29\toolchains\llvm\prebuilt\windows-x86_64\bin\aarch64-linux-android29-clang.cmd
+/data/local/tmp/gl12_nex           GhostLock 二进制
+/data/local/tmp/ksu_handoff.so     接管库（当前为 repo/bin/ksu_handoff.so）
+/data/local/tmp/h.so               -> ksu_handoff.so
+/data/local/tmp/kernelsu.ko        PD1950 SukiSU 模块
+/data/local/tmp/ksud               6.8MB Rust ksud（由 APK 提取）
+/data/local/tmp/stop_at            当前期望 44
+/data/local/tmp/ksud_test.log      setup 阶段的调试输出
 ```
 
-设备侧目录：`/data/local/tmp`
+设备在压力/失败后会掉线 1–3 分钟并自行重启；runner 会轮询 `adb get-state` 与 `getprop sys.boot_completed`。
 
-当前已推送文件（最后一次核对）：
+## 3. 当前已验证产物和哈希
+
+| 产物 | 路径 | SHA-256 | 大小 |
+|---|---|---|---|
+| GhostLock | `repo/bin/ghostlock-pd1950` | `04494c582bc2413ccb417c1fa5964973bd4be629a6baa90a4ba6fc691c7401f3` | 50640 |
+| 接管库 | `repo/bin/ksu_handoff.so` | `bcc93b035160e9da6126bf3be5596c2c8aec40f850b2f0e1ce685045abeb18e4` | 28296 |
+| ksud（APK native） | `repo/bin/ksud` | `726f2b42d4c092c3e0222ca9c484e91c0ba71f03690f2ffe5a2041d8f230e187` | 6849760 |
+| 内核模块 | `repo/lkm/sukisu/kernelsu-pd1950-v3.0.0.ko` | `19a646fd2f0cca38170cbfb1f7bbf80de024d3f15dffbc9566d93a22380cfb8c` | 396312 |
+| 一键脚本 | `repo/scripts/run_sukisu.ps1` | `ce9352fed266a85e68e5326e8a35163d4600d7923b2d8d099800d396ca65c4b0` | - |
+| SukiSU APK | `repo/apk/SukiSU_Nova_v3.0.0_35000-arm64-v8a-release.apk` | `1202adb835a64d8b3df703da7884a2966f8728c131cffb29fb5f48d31d81ac85` | 12016450 |
+
+`ksu_handoff.so` 是 `bcc93b...`；`repo/build/ksu_handoff.so` 与它相同。旧的 `ksu_handoff2.so` / `o1.so` 等是历史调试产物，不应再用。`kernelsu-alioth-v3.0.0.ko` 是非目标机型历史产物，已从提交中排除。
+
+## 4. 一键 PoC 使用方式（当前进度终点）
+
+### 4.1 运行
+
+```powershell
+cd E:\workspace\nex3s_ksu\repo
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run_sukisu.ps1 -Adb D:\adb\adb.exe
+```
+
+可选参数：
 
 ```text
-/data/local/tmp/gl12_nex         原版 GhostLock 二进制，SHA-256 04494c582bc2413ccb417c1fa5964973bd4be629a6baa90a4ba6fc691c7401f3
-/data/local/tmp/h.so             -> ksu_handoff.so 的符号链接（runner 使用）
-/data/local/tmp/ksu_handoff.so   当前接管库
-/data/local/tmp/kernelsu.ko      当前诊断模块
-/data/local/tmp/stop_at          数字；-1 表示不提前返回
-/data/local/tmp/cve22555         路线一 ARM64 测试 exploit
-/data/local/tmp/pwn_target       路线一 pipe-buffer 写测试目标文件
+-Attempts <N>          最大尝试次数，默认 8
+-MonitorSeconds <N>    单次尝试监控秒数，默认 240
+-BootTimeoutSeconds    开机等待秒数，默认 240
+-Serial <serial>       指定 adb 序列号
 ```
 
-## 3. 关键本地产物
+### 4.2 脚本流程
 
-### 3.1 接管库与源码
+1. 等待设备 online 且 `sys.boot_completed=1`。
+2. 对 `gl12_nex`、`ksu_handoff.so`、`ksud`、`kernelsu.ko` 做本地 SHA-256 校验，拒绝任何哈希不匹配的 payload；然后 push 到 `/data/local/tmp`、设置模式并核对设备端哈希。
+3. 写 `/data/local/tmp/stop_at=44`、建立 `h.so` 符号链接、设置 `security.perf_harden=0`、清理旧日志。
+4. 执行 `LD_PRELOAD=/data/local/tmp/h.so ./gl12_nex fullroot`；接管库在特权域下加载模块、执行 setup。
+5. 轮询 `/proc/modules` 直到出现 `kernelsu ... - Live`。
+6. 调用 `echo id | timeout 8 /data/local/tmp/ksud debug su`，要求同时看到 `uid=0(root)` 与 `context=u:r:shell:s0`。
+7. 失败、模块未到 Live 或验证失败时，自动 `adb reboot` 后继续下一次尝试；成功退出码 0。
 
-- 源码：`E:\workspace\nex3s_ksu\repo\sukisu\ksu_handoff.c`
-- 构建产物：`E:\workspace\nex3s_ksu\repo\build\ksu_handoff.so`
-- 当前 SHA-256：`d282658ca452bcc40b8b8133300e79951e245b40b9f8a5b50b60bc8c35edc7aa`
+### 4.3 干净 reboot 实测输出
 
-当前源码状态：
-
-- `N_HELPERS=30`、`POST_BASE=1`
-- `run_injected_stages()`：只执行 **1 次 ACTUAL**，随后恢复 gl12 全局并发回原版 `fullroot`
-- helper 0 为 manager（fork 后执行 stage 并 `_exit`）
-- helper 1..8 为 direct persistent，用于 `SIGZERO` 尝试
-- helper 9..29 为 direct persistent，用于 inode 覆写尝试
-- inode 覆写当前采用 swapped collateral 形状：
-
-```c
-helper_stage_idx(hidx, (unsigned long)(X - 8UL), V, &h2);
-```
-
-即主写落 `*(V)=X-8`，collateral 落 `*(X)=V`。**注意**：这个 swapped 形状尚未验证过 inode 命中；此前验证过命中时用的是原形状 `stage(V, X)`。
-
-- `pause()` 当前被改成：一旦原版 `fullroot` 取得 uid 0，直接
-
-```c
-execl("/data/local/tmp/cve22555", "cve22555", NULL);
-```
-
-这是路线一测试模式。**如果要恢复 SukiSU takeover 路径，必须把 pause() 改回 `takeover()`。**
-
-### 3.2 内核模块
-
-- 构建脚本：`E:\workspace\nex3s_ksu\work\build_lkm.py`
-- 源树：`E:\workspace\nex3s_ksu\work\SukiSU-Nova`（v3.0.0）
-- 当前产品：
+实测日志在 `work/run_sukisu_test.log`，脚本退出码 0：
 
 ```text
-E:\workspace\nex3s_ksu\repo\lkm\sukisu\kernelsu-pd1950-v3.0.0.ko
-size 389608
-SHA-256 16ad06c3a0d30c94d945cc1b0c7b1e7cd2327770eb3c0efb94239f5f7da87766
+[00:37:54] MODULE kernelsu 475136 1 - Loading 0x0000000000000000 (OE+)
+[00:38:51] OUTCOME=live
+[00:38:51] LIVE kernelsu 417792 1 - Live 0x0000000000000000 (OE)
+[00:38:52] verification output: uid=0(root) gid=0(root) groups=0(root) context=u:r:shell:s0
+[00:38:52] SUCCESS: ksud debug su reached uid=0 shell-domain root (u:r:shell:s0)
 ```
 
-当前模块是“诊断绕过版”：
-
-- `overrides/selinux/rules.c` 中 `apply_kernelsu_rules()` 在 `RSTEP(100)` 后直接 `return;`
-- `overrides/core/init.c` 插入了 `ksu_progress`、`stop_at` module_param 与 `KSTEP` 检查点
-- module init 中还创建了 `/proc/ksu_progress`（只 root 可读；实际读权限受 SELinux 限制）
-
-`build_lkm.py` 每次会删掉 `repo/lkm/sukisu/out` 重新复制 SukiSU-Nova 内核源，应用 `patches/*.patch`，再覆盖 `overrides/` 下文件。因此手工改 `out/tree` 不会持久，必须改 `overrides/` 或 `patches/`。
-
-当前 overrides 文件：
+### 4.4 当前设备状态（2026-12-25 00:48 复核）
 
 ```text
-overrides/core/init.c
-overrides/extension/cpu_spoof.c
-overrides/feature/selinux_hide.c
-overrides/infra/seccomp_cache.c
-overrides/manager/pkg_observer.c
-overrides/selinux/rules.c
-overrides/selinux/selinux.c
+kernelsu 417792 1 - Live 0x0000000000000000 (OE)
+Enforcing
+echo id | timeout 6 /data/local/tmp/ksud debug su
+uid=0(root) gid=0(root) groups=0(root) context=u:r:shell:s0
 ```
+
+### 4.5 复现的等价值入口
+
+```sh
+echo id | /data/local/tmp/ksud debug su
+exec -a su /data/local/tmp/sutool -c id
+```
+
+第二条依赖 `work/su_client.c` 编译出的 `/data/local/tmp/sutool`（不在最小一键 payload 中）。两条都不是字面 `/system/bin/su`。
+
+## 5. Git 状态与仓库结构
+
+仓库：`E:\workspace\nex3s_ksu\repo`，`main` 分支，最新提交：
+
+```text
+588b811 Add PD1950 SukiSU one-click PoC reaching shell-domain root
+8fdad21 GhostLock PD1950 v1.0.0: verified CVE-2026-43499 root PoC
+```
+
+提交后工作树应为空（无未提交改动）；没有 push。提交内容：
+
+- `scripts/run_sukisu.ps1` 一键脚本
+- `bin/ghostlock-pd1950`、`bin/ksu_handoff.so`、`bin/ksud`
+- `lkm/sukisu/`：PD1950 模块、patches、overrides、compat、mod_glue、build.sh/check-exports.sh
+- `sukisu/ksu_handoff.c`、`sukisu/ksu-setup.sh`
+- `docs/SUKISU_POC.md`、`docs/HANDOFF.md`、更新后的 `README.md`、`SHA256SUMS`
+- `src/gl12_pd1950.c`、`src/target_pd1950.h` 的早期 PD1950 改动
+
+`.gitignore` 排除 `build/`、`lkm/sukisu/out/`、`*.log` 等；`.gitattributes` 将 `*.so`、`*.ko`、`*.apk`、`bin/*` 标为二进制。`SHA256SUMS` 由仓库内跟踪文件生成，当前为 64 条。
+
+工作目录分区：`repo/` 是交付仓库，`work/` 是研究、临时探针、日志和构建脚本，不纳入 Git 提交。`HANDOFF.md` 位于工作区根，同时复制到 `repo/docs/HANDOFF.md`。
+
+## 6. 内核事实与偏移（PD1950 实测）
+
+### 6.1 符号偏移（相对 `g_text`）
+
+```text
+init_cred                    g_text + 0x23b6d30
+init_stack                   g_text + 0x2380000
+kallsyms_lookup_name         g_text + 0x16f490
+sig_enforce                  g_text + 0x23ecc18  (.data，可写)
+modules_disabled             g_text + 0x27fbe18  (实测为 0)
+sysctl_unprivileged_bpf_disabled g_text + 0x238e280
+sysctl_perf_event_paranoid   g_text + 0x238e284  (对齐注意)
+selinux_state                名义 g_text + 0x1d32b68，ro_after_init/只读
+sys_call_table               g_text + 0x1581ea0
+__arm64_sys_ni_syscall       g_text + 0x58230（native wrapper）
+kimage_voffset               g_text + 0x1d31f70（运行值曾读出，模块最终未依赖）
+```
+
+`g_text` 由原版 `gl12` 泄露；KASLR 下 `runtime = g_text + offset`。
+
+### 6.2 `task_struct`、`cred`、安全结构
+
+```text
+task_struct.comm             0x7a0
+task_struct.real_cred        0x7d0
+task_struct.cred             0x618
+task_struct.pid              0x5e8
+task_struct.tgid             0x5ec
+task_struct.real_parent      0x5f8
+task_struct.group_leader     0x638
+task_struct.mm               0x538
+task_struct.flags            0x64
+task_struct.files            0x7e8
+task_struct.fs               0x7e0
+cred.security                cred + 0x78
+cred.user                    cred + 0x80
+cred.user_ns                 cred + 0x88
+cred.group_info              cred + 0x90
+cred.ucounts                 cred + 0xa8
+sizeof(cred)                 0xb0
+
+task_security_struct: osid+0, sid+4, exec_sid+8, create_sid+12,
+                      keycreate_sid+16, sockcreate_sid+20; sizeof 24
+```
+
+`struct file.f_inode = file + 0x20`，`f_security = file + 0xd0`，`private_data = file + 0xd8`；`struct inode.i_security = inode + 0x38`；`inode_security_struct.sid = isec + 0x1c`、`sclass +0x20`（u16）、`initialized +0x22`（u8，运行时为 1）。实测 tmpfs inode qword 为 `0x0001000700000051`（sid=0x51、sclass=7、initialized=1）。
+
+### 6.3 SELinux 事实
+
+- `selinux_state` 字段：`disabled +0`、`enforcing +1`、`checkreqprot +2`、`initialized +3`、`policycap[6] +4..`、`avc +0x10`、`ss +0x18`；位于只读页，直接 GhostLock 写会 panic。
+- `finit_module` 先走 SELinux `module_load`，再看签名；`init_module(NULL file)` 对任何域都无 `self module_load`，一律 EACCES。
+- `finit_module` 需要 inode 标签 `vendor_file`（伪造 inode sid=33）且源域 `ueventd`/`vendor_init`/`vendor_modprobe`。
+- live policy 不允许任何域对 `vendor_file` 执行 create/write/relabelto；因此伪造 inode sid 通过 SELinux 后进入签名检查。
+- `sig_enforce=1` 时返回 `ENOKEY(126)`；替零 `sig_enforce` 后模块可进入 init。
+- 当前 live policy 中**没有** `ksu` / `ksu_file` 类型；只有既有的 `su` 类型。
+
+## 7. GhostLock 接管流程（`repo/sukisu/ksu_handoff.c`）
+
+### 7.1 constructor
+
+`handoff_ctor` 打开 `/data/local/tmp/ksu_handoff.log`（16KB mmap 日志）、读 `/data/local/tmp/stop_at`、`mkdir /data/local/tmp/ksumnt`、打开 `/proc/self/attr/current`、预读 `/data/local/tmp/kernelsu.ko` 与 `/data/local/tmp/ksud`（6.8MB，供 setup 阶段写入 `/data/adb/ksud`）、扫描 `/proc/*/comm` 和 `/proc/*/cmdline` 生成 `mark_pids`（adbd、zygote、zygote64、sh、ksud）。
+
+### 7.2 注入阶段
+
+`LD_PRELOAD` 截获 `gl12` 的线程创建；`run_injected_stages()` 在接管后依次做：
+
+1. **cred root**：最多 6 次，`helper_stage_idx(STAGE_HELPER, init_cred, cur_task + 0x618, ...)`，以 getuid/euid 是否 0 验证。
+2. **real_cred root**：最多 6 次，同一 helper 形状写到 `cur_task + 0x7d0`，以 `/proc/self/status` 的 Uid 及 `/proc/self/attr/current` 是否转到 `u:r:kernel:s0` 验证。
+3. **ACTUAL 重定向**：最多 8 次，把当前进程 `cred->security` 指向由当前 comm 构造的 fake `task_security_struct`；确认 `u:r:init:s0`（或从 `<open errno=13>`/`shell:s0` 变到目标）后进入 takeover。ACTUAL 未确认但有 cred root 时，再执行 post-ACTUAL real_cred 修复循环。
+4. 未命中则抛出 `INJECT cred miss abort` / `INJECT actual miss abort` 并 park，由 runner reboot 重试。
+
+最终稳定条件是：`cred` 指向 `init_cred`（uid 0）、`real_cred` 也指向 `init_cred`（kernel 域）、`cred->security` 实际重定向到构造的 init sid（随后 takeover 做的 SID 扫描与模块加载）。这样 `commit_creds()` 不再触发 `BUG_ON(task->cred != task->real_cred)`。
+
+### 7.3 takeover
+
+调用 `helper_stage_idx(0, V, X, ...)` 做 inode 覆写；`SIGZERO` 用 `helper_stage_idx(0, S-8, 0, ...)` 清 `sig_enforce`，通过 eBPF 读回确认低 32 位为 0。失败 3 次则 `SIGZERO cap reached with sig_enforce=...` 并 park。之后：
+
+- 在 `/proc/*` 扫描 admin/capable SID，寻找 `finit_module` 的可用源域；
+- 用 tmpfs 在 `/mnt` 写 `/mnt/ksu0.ko`，并校验 inode 指向；
+- 对打开文件的 inode 构造 fake `inode_security_struct`（BPF array map value offset 0xd0），GhostLock 写 `inode->i_security` 指向 fake；
+- 以 `vendor_init` SID 316 调用 `finit_module`，成功日志 `FINALTRY src=316 sid=33 fd=15 ret=0 errno=0`；
+- 向内核模块传入 params（256 字节）：
+
+```text
+kln=0x<kallsyms_lookup_name> level=3 allow_shell=1 stop_at=<44>
+ksu_trace_addr=0x<g_text+0x238e284>
+sys_call_table=0x<g_text+0x1581ea0>
+ni_syscall=0x<g_text+0x58230>
+mark_pids=<逗号分隔 PID>
+```
+
+### 7.4 helper 机制
+
+`N_HELPERS=1`、`STAGE_HELPER=0`、`POST_BASE=0`。helper 0 是 manager：fork 一个短命子进程，子进程新建 UDP socket 赋给 `main_base+0x16310` 的 `g_sock`，调 `main_base+0xb224` 的 stage，写回共享槽后 `_exit(0)`，父进程 waitpid。要求 helper 是 fresh short-lived child；曾经改成常驻子进程反而降低命中。每 boot 只允许有限次数（cred ≤6、real_cred ≤6、ACTUAL ≤8、zero ≤3、inode ≤4），达到上限 park 让 runner reboot，避免多线程进一步拖垮内核。
+
+### 7.5 setup 阶段
+
+`run_setup()` 在接管完成后由模块初始化流程在模块内 fork/exec，不是 shell 里运行 `ksu-setup.sh`。会把 `/data/local/tmp/ksud` 复制到 `/data/adb/ksud` 并创建 `/data/adb/ksu/bin/{ksud,su,resetprop}` 入口（受各 boot 时 SID 权限影响），并把 `/data/local/tmp/ksud debug info` 的结果记到 `ksud_test.log`。在当前 shell 域 root 下不能访问 `/data/adb`，因此这些文件只对相应 root helper 生效，常规 shell 看不到或无法遍历。
+
+## 8. SukiSU 模块（当前最终版本）
+
+### 8.1 构建
+
+源树：`work/SukiSU-Nova`（v3.0.0，含 userspace/ksud 与 kernel）。项目构建脚本：`work/build_lkm.py`。每次构建会：
+
+1. 删除 `repo/lkm/sukisu/out`；
+2. 把 `work/SukiSU-Nova/kernel` 复制到 `out/tree`；
+3. 应用 `repo/lkm/sukisu/patches/*.patch`；
+4. 覆盖 `repo/lkm/sukisu/overrides/` 下文件；
+5. 用 NDK clang + ld.lld 编译 51 个对象，链接并 strip debug 到 `repo/lkm/sukisu/kernelsu-pd1950-v3.0.0.ko`。
 
 构建命令：
 
@@ -130,648 +263,131 @@ overrides/selinux/selinux.c
 python -X utf8 E:\workspace\nex3s_ksu\work\build_lkm.py
 ```
 
-### 3.3 自动运行器
+**不要直接改 `out/tree`**，会被删除重建；改 `overrides/`、`patches/` 或更新后的 `work/SukiSU-Nova/kernel` 源。当前 `work/op8-src` 的 SELinux 头文件已从 `work/op8-src-selinux-backup` 恢复为构建原始版本。
 
-- `E:\workspace\nex3s_ksu\work\handoff_runner.py`
+### 8.2 已修的关键源码
 
-调用：
+| 文件 | 改动 |
+|---|---|
+| `overrides/hook/arm64/syscall_hook.c` | `ksu_syscall_hook_init()` 解析 `sys_call_table` 后直接设置 `ksu_dispatcher_nr=-1` 返回；不再执行 `ksu_find_ni_syscall_slots` / fixmap `ksu_patch_text()`，避免 `stop_machine()` 返回 `-EFAULT/-ENODEV` |
+| `overrides/hook/syscall_hook_manager.c` | 新增 `ksu_try_direct_install_fd()`：在 `sys_enter` 对 `__NR_reboot` 魔数 `0xDEADBEEF/0xCAFEBABE` 请求，用 `task_work_add()` 调 `ksu_install_fd()` 把驱动 fd 写到用户指针；另新增 `ksu_try_direct_elevate_su()` 对 `__NR_execve`、`argv[0]=="su"` 调 `escape_with_root_profile()` |
+| `overrides/hook/tp_marker.c` | `ksu_mark_running_process_locked()` 只标记 current 与 `mark_pids=` 模块参数里的 PID；不再走 `for_each_process_thread()` 全表链表遍历 |
+| `overrides/policy/app_profile.c` | `escape_with_root_profile()` 的线程遍历改为只标记 current；保留 `ksu_mark_progress` 诊断点 |
+| `overrides/policy/allowlist.c` | `ksu_get_root_profile()` 对 `allow_shell && uid==SHELL_UID` 直接返回内置 `default_root_profile`（绕过挂死的 RCU 查询）；`default_root_profile.selinux_domain` 改为 `u:r:shell:s0` |
+| `overrides/core/init.c` | 保留 KSTEP/ksu_mark_progress 诊断；跳过 `ksu_observer_init()`；后续执行 `track_throne(false)` 等正常路径 |
+| `overrides/selinux/rules.c` | `apply_kernelsu_rules()` 当前在 `RSTEP(100)` 后 `return; /* PD1950 diagnostic: bypass hanging live-policy mutation */` |
+
+`ksu_mark_progress(n)` 写 `g_text + 0x238e284`（`sysctl_perf_event_paranoid`），并 `msleep(1200)`；runner 通过读 `/proc/sys/kernel/perf_event_paranoid` 看到进度码（如 3..44、801..808、910 等）。最终态通常显示 44 或 910，不代表真实 perf 值。
+
+### 8.3 模块参数
+
+由 handoff takeover 传给模块参数：
+
+```text
+kln=0x... level=3 allow_shell=1 stop_at=44 ksu_trace_addr=0x...
+sys_call_table=0x... ni_syscall=0x... mark_pids=...
+```
+
+`stop_at=44` 让 `KSTEP(44)` 返回并进入 Live；`stop_at=-1` 表示不提前返回，完整 init 同样可到 44（依赖 bypass + tracepoint 修复）。`/data/local/tmp/stop_at` 是 handoff 读取后传给模块的源。
+
+### 8.4 本地端到端验证记录
+
+- 完整 init 到 Live：`work/probe_stop44e.log`、`work/probe_sufix.log`、`work/probe_initdom.log`、`work/probe_alwfix.log`、`work/probe_final2.log`、`work/probe_restore_live2.log`
+- 模块 Live 但不同域尝试：`work/probe_initdom.log`、`work/probe_vendinit.log`
+- 最终模块重新构建日志：`work/build_lkm_restore2.log`，输出 `failures 0 objects 51`、`link 0`、`objcopy 0 ... 396312`
+
+## 9. 历史实验及根因（供接手理解，不是当前配置）
+
+### 9.1 fixmap 修补 `sys_call_table` 失败
+
+早期 `ksu_syscall_hook_init()` 用供应商 fixmap poke / `stop_machine()` 写 `sys_call_table`，在 PD1950 上 `phys_from_virt()` 页表翻译失败，`stop_machine()` 返回 `-EFAULT`（进度编码 832），导致后续 init 流程挂起。构建头的 `FIX_TEXT_POKE0`/fixmap 枚举与目标内核不一致；直接计算 `kimage_voffset` 写物理地址也导致 panic。**当前不依赖 fixmap**，改用 `sys_enter` tracepoint + `task_work_add()` 安装驱动 fd。
+
+### 9.2 task_struct 链表遍历挂死
+
+`for_each_process_thread()` / `for_each_thread()` 沿构建头偏移遍历时 fault/自旋。修复见 8.2（tp_marker 只标记 current + selected PIDs；app_profile 只标记 current）。
+
+### 9.3 cred/real_cred 一致性
+
+早期只改 `task->cred` 为 `init_cred` 而 `task->real_cred` 不是，`commit_creds()` 的 `BUG_ON(task->cred != task->real_cred)` 导致 KSTEP24 后崩溃。handoff 现先 cred，再 real_cred，再 ACTUAL 重定向；稳定通过。
+
+### 9.4 `ksud debug su` 挂死
+
+`escape_with_root_profile()` 的 `for_each_thread` 自旋；`ksu_get_root_profile()` 的 RCU 路径在 PD1950 上挂死。改为只标记 current 并让 `allow_shell` 直接返回默认 profile 后，`ksud debug su` 可正常输出并在 shell 域执行命令。
+
+### 9.5 为什么没有单纯“重新打开 apply_kernelsu_rules()”就成功
+
+尝试关闭 bypass 后，模块停在 `PROGRESS=152`，即进入 `ksu_type(db, KERNEL_SU_DOMAIN, "domain")` 后不返回；把 `work/vivo-src` 的策略布局头文件选择性替换进 `work/op8-src` 后又在 `apply_kernelsu_rules()` 中挂起或设备掉线。相关日志：`work/probe_rules_fine.log`、`work/probe_sel_policy.log`、`work/probe_sel_policy_norcu.log`、`work/probe_vivo_headers.log`、`work/probe_rules_on.log`。相关诊断模块已保存于 `work/kernelsu_sel_policy*.ko` 等，但**不是最终 payload**；随后已恢复原始头文件与 bypass。
+
+### 9.6 manager-appid / setresuid 短路径的否定结果
+
+- 临时插桩读 `ksu_manager_appid`：`.data` 偏移 `0xb0`；某 boot 运行时地址 `0xffffff912f7520b0`，值 **-1 (`KSU_INVALID_APPID`)**；日志 `work/probe_appidtrace.log`。
+- 强制写成 manager UID `10236`（`com.sukisu.nova` 的 userId）后另一 boot 地址 `0xffffffa75d8270b0`、值 10236（`work/probe_pathtest_su.log`）；这只是诊断构建，最终已移除。
+- 在 `u:r:shell:s0` root 进程 `setresuid(10236,10236,10236)` 返回 **-1 errno=1 EPERM**，`getuid()` 仍 0；对照 uid 2000 也同样 EPERM。测试程序 `work/ksu_grant_test.c`、设备 `/data/local/tmp/ksu_grant_test`；日志 `/data/local/tmp/ksu_grant_test.log`。
+- 临时把默认 root profile 改为 `u:r:init:s0` 或 `u:r:su:s0`：能加载到 Live，但该域下 `/data/local/tmp` 辅助程序无法正常执行/产生输出，无法完成后续测试。
+- 临时 `setenforce(false)` 诊断在 KSTEP44 后设备掉线，已回滚。
+- 结论：该短路径在当前镜像不可直接成立；要恢复至少需要让 `ksu_manager_appid` 正确注册、让 `setresuid` 的域有 SELinux `CAP_SETUID` 许可或改用内核 cred 切换，并先有 `u:r:ksu:s0` 类型。
+
+### 9.7 其它路线与负面结果
+
+- `ksud module list` 在 shell 域下仍 `Permission denied (os error 13)`（`/data/adb` 不可访问）；`ksud debug mark get` 等 manager-only 命令也可能被拒。
+- `/data/local/tmp/su` 直接 execve 即使使用中性 argv0 `exec -a notsu /data/local/tmp/su -c id` 仍 `Operation not permitted`；同二进制改名 `sutool` 可执行。因此字面 `su` 路径不是单纯 argv0 hook 问题。
+- 早期“路线一 CVE-2021-22555”只做过 ARM64 编译与 pipe-buffer 写测试；未完成可靠利用，后续重心回到 GhostLock+LD_PRELOAD。相关临时文件在 `work/cve22555/`。
+- GhostLock 多次失败会造成设备短时掉线或要求 reboot；这是该 exploit 的概率性和副作用，不是普通脚本错误。
+- `ksud debug su` 在 `u:r:init:s0` 下 stdout 被 vendor SELinux 阻止；最终已把 root profile 改为 `u:r:shell:s0`。
+
+## 10. 常用命令与排障
+
+### 10.1 一键运行/重试
 
 ```powershell
-python -u -X utf8 E:\workspace\nex3s_ksu\work\handoff_runner.py ATTEMPTS PRE MON > log 2>&1
+# 推荐：直接运行仓库脚本，自动尝试 8 次
+powershell -NoProfile -ExecutionPolicy Bypass -File E:\workspace\nex3s_ksu\repo\scripts\run_sukisu.ps1 -Adb D:\adb\adb.exe -Attempts 8 -MonitorSeconds 240
+
+# 手工启动（设备已重新部署 payload 后）
+& D:\adb\adb.exe shell 'echo 44 > /data/local/tmp/stop_at; ln -sf ksu_handoff.so /data/local/tmp/h.so; setprop security.perf_harden 0'
+& D:\adb\adb.exe shell 'cd /data/local/tmp; LD_PRELOAD=/data/local/tmp/h.so nohup ./gl12_nex fullroot >/dev/null 2>&1 &'
 ```
 
-当前 runner 特性：
+研究期间旧 runner 仍在 `work/probe_runner.py`（用法 `python -u -X utf8 work/probe_runner.py <attempts> <monitor_sec>`），它使用同一个 `D:\adb\adb.exe`、等 `/proc/modules` 里模块出现 ` Live ` 后退出 0；业务交付以 `repo/scripts/run_sukisu.ps1` 为准。
 
-- 使用 `D:\adb\adb.exe`
-- 首 boot 的强制 reboot 已临时关闭（`if False and a==1`）
-- 监控 handoff 日志；遇到 `ROOTMISS`、`takeover finished`、`INJECT done outer globals restored` 等标记会结束当前 attempt 并自动重启下一个 attempt
-- 输出 `module_loaded` 时 exit 0
-
-### 3.4 路线一 PoC
-
-已下载的公开 CVE-2021-22555 实现：
-
-```text
-work\cve22555\tukru\CVE-2021-22555-main\exploit.c
-work\cve22555\xyjl-ly\CVE-2021-22555-Exploit-main\cve_2021_22555.c
-work\cve22555\veritas501\CVE-2021-22555-PipeVersion-master\exploit.c
-```
-
-已修改的测试源：
-
-```text
-work\cve22555\exploit_test.c
-```
-
-修改内容：
-
-- `init_unshare()` 开头直接 `return;`（绕过 `CONFIG_USER_NS=n`）
-- `ATTACK_FILE` 改为 `/data/local/tmp/pwn_target`
-- 内嵌 attack_data 仍是 x86_64 ELF，仅用于验证 pipe-buffer 写是否发生，不是最终 arm64 payload
-
-ARM64 静态构建：
+### 10.2 验证命令
 
 ```powershell
-$cc = 'E:\workspace\nex3s\work\toolchain\android-ndk-r29\toolchains\llvm\prebuilt\windows-x86_64\bin\aarch64-linux-android29-clang.cmd'
-& $cc -O2 -static -no-pie -Wno-gnu-variable-sized-type-not-at-end `
-  E:\workspace\nex3s_ksu\work\cve22555\exploit_test.c `
-  -o E:\workspace\nex3s_ksu\work\cve22555\exploit_test_arm64
+& D:\adb\adb.exe shell 'grep kernelsu /proc/modules; getenforce; cat /proc/sys/kernel/perf_event_paranoid'
+& D:\adb\adb.exe shell 'echo id | timeout 6 /data/local/tmp/ksud debug su'
+& D:\adb\adb.exe shell '/data/local/tmp/ksud debug version; /data/local/tmp/ksud debug info'
+& D:\adb\adb.exe shell 'exec -a su /data/local/tmp/sutool -c id'
+& D:\adb\adb.exe shell 'strings /data/local/tmp/ksu_handoff.log | tail -30'
 ```
 
-产物 SHA-256：`4cbea69fb70161a230b9ecf24871d52763e0e4068d0d42788b117f81bc25105d`
-
-已推送到 `/data/local/tmp/cve22555`。
-
-**该 exploit 尚未在 root 窗口实际执行过**：最近几次原版 fullroot 都 `ROOTMISS uid=2000`，pause hook 没进入 uid0 分支。
-
-## 4. 目标内核已确认事实
-
-### 4.1 配置
-
-```text
-CONFIG_MODULE_SIG=y / FORCE=y / SHA512
-CONFIG_MODVERSIONS=y
-CONFIG_KPROBES 未设
-CONFIG_KEXEC 未设
-CONFIG_DEVMEM 未设
-CONFIG_PROC_KCORE 未设
-CONFIG_STRICT_KERNEL_RWX=y
-CONFIG_STRICT_MODULE_RWX=y
-CONFIG_TMPFS_XATTR=y
-CONFIG_OVERLAY_FS=y
-CONFIG_FTRACE=y
-CONFIG_BPF_SYSCALL=y
-CONFIG_BPF_EVENTS=y
-CONFIG_HAVE_EBPF_JIT=y
-CONFIG_SECURITY_PERF_EVENTS_RESTRICT=y
-# CONFIG_USER_NS is not set
-# CONFIG_VSOCKETS is not set
-CONFIG_SLAB_FREELIST_RANDOM=y
-CONFIG_SLAB_FREELIST_HARDENED=y
-CONFIG_HARDENED_USERCOPY=y
-CONFIG_ANDROID_BINDER_IPC=y
-CONFIG_PACKET=y
-CONFIG_NETFILTER_XTABLES=y
-CONFIG_IP_NF_IPTABLES=y
-```
-
-### 4.2 符号偏移（相对 `g_text`）
-
-```text
-init_cred                    g_text + 0x23b6d30
-init_stack                   g_text + 0x2380000
-kallsyms_lookup_name         g_text + 0x16f490
-sig_enforce                  g_text + 0x23ecc18  (.data，可写)
-modules_disabled             g_text + 0x27fbe18  (实测已为 0)
-sysctl_unprivileged_bpf_disabled g_text + 0x238e280
-sysctl_perf_event_paranoid   g_text + 0x238e284（对齐注意）
-selinux_state                名义 g_text + 0x1d32b68，位于 ro_after_init/只读页
-```
-
-KASLR：`g_text` 由 gl12 原版泄露；PD1950 runtime symbol = `g_text + offset`。
-
-### 4.3 PD1950 `task_struct` 偏移
-
-```text
-comm            0x7a0
-real_cred       0x7d0
-cred            0x618
-pid             0x5e8
-tgid            0x5ec
-real_parent     0x5f8
-parent          0x600
-group_leader    0x638
-stack           0x58
-fs              0x7e0
-files           0x7e8
-nsproxy         0x7f0
-signal          0x7f8
-sighand         0x800
-mm              0x538
-flags           0x64
-```
-
-cred 结构：
-
-```text
-security     cred + 0x78
-user         cred + 0x80
-user_ns      cred + 0x88
-group_info   cred + 0x90
-ucounts      cred + 0xa8
-sizeof(cred) = 0xb0
-```
-
-### 4.4 `task_security_struct`
-
-```c
-struct task_security_struct {
-    u32 osid;          // +0
-    u32 sid;           // +4
-    u32 exec_sid;      // +8
-    u32 create_sid;    // +12
-    u32 keycreate_sid;
-    u32 sockcreate_sid;
-}; // sizeof = 24
-```
-
-### 4.5 `inode_security_struct` 与相关偏移
-
-目标反汇编确认：
-
-```text
-task_struct.files              task + 0x7e8
-files_struct.fdt               files + 0x20
-fdtable.max_fds                fdt + 0
-fdtable.fd                     fdt + 8
-struct file.f_inode            file + 0x20
-struct file.f_security         file + 0xd0
-struct file.private_data       file + 0xd8
-struct inode.i_security        inode + 0x38
-struct inode_security_struct.sid         isec + 0x1c
-struct inode_security_struct.sclass      isec + 0x20 (u16)
-struct inode_security_struct.initialized isec + 0x22 (u8，运行时为 1)
-```
-
-从实际 inode 读出的 qword `0x0001000700000051`：sid=0x51(tmpfs)、sclass=7、initialized=1。
-
-### 4.6 SELinux 关键事实
-
-- `selinux_state` 位于只读页，直接 GhostLock 写会 panic；
-- 字段布局：disabled +0、enforcing +1、checkreqprot +2、initialized +3、policycap[6] +4..、avc +0x10、ss +0x18；
-- 策略检查顺序：`init_module`/`finit_module` 先经过 SELinux `module_load`，之后才到模块签名；
-- `init_module(NULL file)` 对任何域都无 `self module_load`，因此全部 EACCES；
-- `finit_module` 需要 inode 标签为 `vendor_file` 且源域为 `ueventd`/`vendor_init`/`vendor_modprobe`；
-- 整个策略不允许任何域对 `vendor_file` 执行 create/write/relabelto；
-- 实测伪造 inode sid=`33` 后，`vendor_init` SID 316 通过 SELinux，进入签名检查；
-- 模块签名强制 `sig_enforce=1` 时返回 `ENOKEY(126)`；
-- GhostLock 零写把 `sig_enforce` 清 0 后，模块可进入 init。
-
-### 4.7 模块加载成功证据
-
-历史日志 `handoff_try64.log` / `try72.log` / `try75.log` / `try77.log` / `try95.log` 等曾记录：
-
-```text
-OVW confirmed X=... V=... sig_enforce=0
-FK sid=33 update=0
-FINALTRY src=316 sid=33 ret=-1 errno=126   （签名强制未关时）
-```
-
-清 signature 后：
-
-```text
-kernelsu 413696 0 - Live 0x0000000000000000 (OE)   # stop_at=20 时
-kernelsu 466944 1 - Loading ...                     # 完整 init 时挂起
-```
-
-## 5. GhostLock 原语与写形状
-
-原版二进制：`repo\bin\ghostlock-pd1950`，设备 `/data/local/tmp/gl12_nex`。
-
-`run_stage(pc, right)` 位于原二进制内偏移 `0xb224`，语义：
-
-```text
-主写： *(uint64_t *)right = pc
-附带： *(uint64_t *)(pc + 8) = right
-```
-
-注意：
-
-- `stage_ret=0` 仅表示整个竞态流程跑完，**不保证写入命中**；
-- 每个 stage 会在内核留下悬空 waiter 引用 W 线程内核栈；进程/线程退出会释放栈，可能导致延迟 panic；
-- 同一进程连续运行很多 stage 会累积残留线程、降低后续命中率；
-- 之前多次实测 `stage(x, right)` 与 `stage(S-8, 0)`（collateral 零写）可命中。
-
-常用写形状：
-
-```text
-非零主写：        stage(V, X)            -> *(X)=V, *(V+8)=X
-非零 collateral： stage(X-8, V)          -> *(V)=X-8, *(X)=V
-零写 collateral： stage(S-8, 0)          -> *(S)=0
-```
-
-历史已验证：
-
-- `ACTUAL`：`stage(F, init_cred+0x78)`，F=`g_cur+comm`，把 `init_cred.security` 指向伪造 tsec；
-- 原版 root：`stage(init_cred, g_cur+0x7d0)`（real_cred）与 `stage(init_cred, g_cur+0x618)`（cred）；
-- `SIGZERO`：`stage(gtext+OFF_SIG_ENFORCE-8, 0)`，qword 回读从 1 变 0；
-- inode 覆写：历史上命中时使用 `stage(V, inode+0x38)`，其中 V 是 BPF map value 内核地址。
-
-## 6. eBPF 任意内核读
-
-`ksu_handoff.c` 已实现并实测成功：
-
-- `bpf_open_map()`：创建 `BPF_MAP_TYPE_ARRAY`，key=4，value=64，max_entries=1；
-- `bpf_install_read_prog()`：22 条 raw tracepoint eBPF 指令，helper `map_lookup_elem(1)`、`probe_read(4)`；
-- `bpf_attach_sched()`：attach raw tracepoint `"sched_switch"`；
-- `bpf_rd64(addr,&out)`：更新 map 的 addr，nanosleep 触发调度，再 lookup 结果。
-
-验证读：
-
-```text
-task->files (task+0x7e8)
-files->fdt (files+0x20)
-fdt->fd (fdt+8)
-fd[fd] -> struct file *
-file->f_inode (file+0x20)
-inode->i_security (inode+0x38)
-i_security->sid (isec+0x1c)
-```
-
-均返回合理内核指针与 qword。
-
-BPF 权限：需要切到 `bpfloader` SID（boot 间 SID 值可能 995~1000 漂移，靠扫描 `sethostname` / `delete_module` 找 admin SID）。`bpfloader` SID 为 `bpf_sid` 时 map create / prog load / attach 成功。
-
-## 7. Fake inode_security_struct
-
-位置：第二个 BPF array map `fakemap` 的 value。
-
-步骤：
-
-1. `fakemap = bpf_open_map()`（64 字节 value）；
-2. 遍历父进程 fdtable 找到 `fakemap` 的 `struct file *`；
-3. 读 `file->private_data`（file+0xd8）得到 `struct bpf_array *`；
-4. 扫描 map 内存，找写入的 marker `0x4b53554d41505631`，value 偏移实测 `0xd0`；
-5. 从真实 `tmpfs inode->i_security` 复制 64 字节到 `fk[8]`；
-6. 修改 `fk[3]` 高 32 位为 `33`（vendor_file SID）；
-7. `bpf_map_write_raw(fakemap, fk)` 写回；
-8. `V = map_ptr + 0xd0` 即 fake struct 内核地址；
-9. 用 GhostLock 把 `inode+0x38` 改为 `V`；
-10. 回读 `Xnow == V` 即覆写成功。
-
-注意 swapped 形状 `stage(X-8, V)` 会把 map value 首 8 字节写成 X-8；若采用它，完成后必须立刻用 `bpf_map_write_raw(fakemap, fk)` 恢复完整 fake struct 再 `finit_module`。
-
-## 8. 当前接管流程（`ksu_handoff.c`）
-
-### 8.1 constructor
-
-- 打开 `/data/local/tmp/ksu_handoff.log`，ftruncate 16384，mmap MAP_SHARED 作为日志；
-- 读取 `stop_at` 文件；
-- 打开 ctxfd、`kofd=/data/local/tmp/kernelsu.ko` 并预读整个 ko 到匿名 mmap `ko_buf`；
-- `main_base = getauxval(AT_PHDR) - 64`；
-- 解析 `real_pch = dlsym(RTLD_NEXT,"pthread_create")`。
-
-### 8.2 新策略（当前）
-
-第一次 `pthread_create` 且 `*(main_base+OFF_G_PROBE)==45` 时：
-
-1. `run_injected_stages(gtext)`：
-   - `gcur = *(main_base+0x16318)`；
-   - `F = gcur + 0x7a0`（comm 地址）；
-   - `right = gtext + init_cred + 0x78`；
-   - mmap 65536 MAP_SHARED 匿名页 `g_sh`；
-   - fork `N_HELPERS=30` 个 helper 子进程；
-   - `install_fake_sid(1)` 把 comm 编码为 fake tsec（sid 在 comm[4..7]）；
-   - **只执行 1 次** `stage(F,right)`（带大量日志）；
-   - 恢复 hook 前保存的 gl12 全局区（`OFF_STATE_SAVE=0x16360`，长度0xb4）；
-   - 返回，让 `real_pch` 创建原版线程，原版 `fullroot` 继续。
-2. 原版 `fullroot` 自己执行 real_cred / cred 阶段。
-3. 成功后原版调用 `pause()`，命中 LD_PRELOAD 的 `pause()` 覆盖。
-4. 当前 pause 覆盖：
-   - 若 uid0/euid0：`execl("/data/local/tmp/cve22555",...)`（路线一模式）；
-   - 否则记录 `ROOTMISS original pause uid=...` 并永久 nanosleep。
-
-### 8.3 如果要恢复 SukiSU takeover
-
-把 `pause()` 中路线一 `execl` 改回：
-
-```c
-int r = install_fake_sid(1);
-takeover();
-```
-
-`takeover()` 现有流程：
-
-1. POSTROOT ZEROTEST（仅诊断）；
-2. SID 1..4096 扫描：
-   - `install_fake_sid(sid)`；
-   - `sethostname((void*)1,1)`：EFAULT 记为 ADMIN；
-   - `delete_module("ksu_probe_missing")`：ENOENT 记为 CAP_SYS_MODULE candidate；
-   - candidate 立即 `init_module(ko_buf,ko_len,params)`；
-3. 典型映射（随 boot 漂移）：
-
-```text
-30 init
-316 vendor_init
-327 ueventd
-330 vendor_modprobe
-515 qti_init_shell
-995~998 bpfloader
-```
-
-4. 打开 `/mnt/ksu0.ko`（由 init SID 30 挂载默认 tmpfs size=4194304,mode=0755 并写入完整 ko）；
-5. 当前仅 vendor_init SID 316 能成功 open tmpfs 文件（327/330 在打开阶段 EACCES）；
-6. BPF arbitrary read 找 inode；
-7. fakemap 构造 fake inode_security；
-8. helper zero workers 清 `sig_enforce`；
-9. helper inode workers 覆写 `inode->i_security`；
-10. `finit_module` 用 vendor_init SID 316 + fsec 匹配 + fake inode sid 33；
-11. 成功后 `run_setup()`：clone + exec `/system/bin/sh /data/local/tmp/ksu-setup.sh`。
-
-## 9. helper 机制
-
-`helper_loop(idx)`：
-
-- `idx == 0` manager：收到请求 `fork()` 子进程，子进程创建新 UDP socket 赋给 gl12 全局 `g_sock`（0x16310），调用 `main_base+0xb224` 的 stage，写回 s[4]/s[1]，`_exit(0)`；父 waitpid。
-- `idx >= 1` direct persistent：本进程直接 `stage`，写回共享槽位后继续循环。
-
-**曾在 helper_loop 中犯过 bug**：`s` 没加 `idx*64`，导致所有 direct worker 监听 slot0。已修为：
-
-```c
-volatile unsigned long *s = g_sh + (unsigned long)idx * 64UL;
-```
-
-修复后日志出现 `SIGZERO#0 h=1 hr=0 qword=0`、`HELPER#0 h=2 hr=0`，证明 worker 调度正常。
-
-helper 数量/索引当前：
-
-```text
-N_HELPERS=30
-idx 0: manager
-idx 1..8: SIGZERO（最多 8 次）
-idx 9..29: inode（最多 21 次）
-```
-
-## 10. 关键实验历史与日志
-
-日志目录：`E:\workspace\nex3s_ksu\work\`
-
-重要里程碑：
-
-- `handoff_try17.log`：首次 fake tsec 成功、admin12/cap4
-- `handoff_try20.log`：默认 tmpfs `/mnt` 挂载/写入成功
-- `handoff_try28.log`：eBPF scratch 写第一次命中
-- `handoff_try36/37/38/39/40/41`：BPF walk、fakemap、helper 写目标诊断
-- `handoff_try64.log`：首次 `FINALTRY src=316 sid=33 ret=-1 errno=126`，模块进入加载
-- `handoff_try72.log`：fresh-child 模式 SIGZERO + inode 双命中，模块加载成功记录
-- `handoff_try75.log`：模块 Loaded
-- `handoff_try77.log`：`stop_at=20` => `Live`，说明前 20 步正常返回
-- `handoff_try82/84/85/86/87/88`：`stop_at=31/25` 等 => `Loading`，确认挂起在 `apply_kernelsu_rules`
-- `handoff_try93.log`：fresh-child 模式下 root cred#4 成功，admin12/cap4，sigzero#0 命中
-- `handoff_try95.log`：ACTUAL fresh-child + root + sigzero+inode 命中，`FINALTRY src=316` 加载成功（诊断日志）
-- `handoff_try101..110`：策略挂起 bisect 与 worker 生命周期实验
-- `handoff_try117..130`：新“单次 ACTUAL + 原版 fullroot + pause 接管”策略，多次到达 takeover；其中 `try122` ACTUAL+root+sigzero 成功、inode miss；`try128` 出现 ACTUAL 命中 admin12、原版 root、SIGZERO 命中、inode miss；`try130` 单次机会 ROOTMISS
-- `handoff_try131/132`：路线一 pause execl 测试，两次均 ROOTMISS，未实际执行 `/data/local/tmp/cve22555`
-- `handoff_try133.log`：最后一次自动重试，最后一次读到 `ROOTMISS uid=2000`；runner 在 11:21 后已停止
-
-设备当前（写本文档时）：
-
-- uptime 约 23 min
-- load average 约 `18.11, 15.79, 12.08`（最后一次失败留下的残留线程，尚未硬重启清理）
-- `/proc/modules` 中无 kernelsu
-- 无持久 root；SELinux enforcing=1
-
-## 11. 路线一：CVE-2021-22555 ARM64 移植状态
-
-### 11.1 候选筛选
-
-- `CVE-2020-14386`：排除。`CONFIG_USER_NS` 未开；`tpacket_rcv()` 已有 `macoff+snaplen` 溢出/下溢检查与 `snaplen<0` 修正。
-- `CVE-2019-2215` binder：排除。目标 binder 代码已有 `wake_up_poll(&thread->wait, EPOLLHUP | POLLFREE)` 与 `BINDER_LOOPER_STATE_POLL` 下的 `synchronize_rcu()`。
-- `CVE-2021-26708` vsock：排除。`CONFIG_VSOCKETS` 未开。
-- `CVE-2021-22555` xtables：保留。`CONFIG_NETFILTER_XTABLES=y`、`CONFIG_IP_NF_IPTABLES=y`。
-
-### 11.2 已做的修改与构建
-
-- 源文件复制为 `work\cve22555\exploit_test.c`
-- `init_unshare()` 直接 return（绕过 CONFIG_USER_NS=n，依赖已有 uid0 + CAP_NET_ADMIN）
-- `ATTACK_FILE` 改为 `/data/local/tmp/pwn_target`
-- NDK 编译为 ARM64 静态 ELF：`work\cve22555\exploit_test_arm64`
-- 已推送 `/data/local/tmp/cve22555`，目标文件 `/data/local/tmp/pwn_target` 内容仍为 `TARGETTEST\n`（未被写）
-- 当前 `/data/local/tmp/ksu_handoff.so` 的 pause hook 已改成 uid0 后 execl `/data/local/tmp/cve22555`，但最近两次 root 未成功，所以从未真正启动该 exploit
-
-### 11.3 尚未完成的适配点
-
-- exploit 内嵌 payload 是 x86_64 ELF 静态 shellcode（会 setuid(0)+execve("/bin/sh")），需要替换为 arm64 Android payload 或改成直接内核写 payload；
-- PipeVersion 只提供页缓存写原语（通过 `pipe_buffer.flags |= PIPE_BUF_FLAG_CAN_MERGE`），不是直接内核任意写；需要进一步升级/武器化；
-- 需验证目标 4.19 arm64 的 `msg_msg`/`msg_msgseg`/`pipe_buffer` 布局和 kmalloc 缓存对齐；
-- 需要决定最终利用路径（例如改内核函数指针/工作队列回调、modprobe_path、或其他可写内核目标）并绕过 SELinux。
-
-## 12. 常用命令
-
-统一 adb：
-
-```powershell
-$adb='D:\adb\adb.exe'
-& $adb devices -l
-& $adb shell 'uptime; grep kernelsu /proc/modules'
-```
-
-编译 handoff：
-
-```powershell
-$cc='E:\workspace\nex3s\work\toolchain\android-ndk-r29\toolchains\llvm\prebuilt\windows-x86_64\bin\aarch64-linux-android29-clang.cmd'
-& $cc -shared -fPIC -O1 E:\workspace\nex3s_ksu\repo\sukisu\ksu_handoff.c -o E:\workspace\nex3s_ksu\repo\build\ksu_handoff.so -ldl
-```
-
-注意路径：NDK 在 `E:\workspace\nex3s\work\...`，不是 `E:\workspace\nex3s_work\...`。PowerShell 中误写会导致编译旧文件未更新，务必核对输出 hash。
-
-推送并运行：
-
-```powershell
-& $adb push E:\workspace\nex3s_ksu\repo\build\ksu_handoff.so /data/local/tmp/ksu_handoff.so
-& $adb shell 'chmod 755 /data/local/tmp/ksu_handoff.so; echo -1 > /data/local/tmp/stop_at'
-python -u -X utf8 E:\workspace\nex3s_ksu\work\handoff_runner.py 20 12 120 *> E:\workspace\nex3s_ksu\work\handoff_new.log
-```
-
-## 13. 恢复与排障要点
-
-- **adb 冲突**：只使用 `D:\adb\adb.exe`，不要混 PATH 的 adb；出现 protocol fault 就 kill-server/start-server。
-- **设备高负载/掉线**：多是 GhostLock 残留线程造成，可 `adb reboot` 或长按电源 10–15s 硬复位。当前 load 18 是失败的 `gl12_nex` 残留线程，需重启清理。
-- **每次 reboot 后**：`security.perf_harden` 恢复 1，runner 会设置 `setprop security.perf_harden 0`。
-- **`kernelsu.ko` 必须 root 前预读**：handoff constructor 已读入 `ko_buf`，因为 root 后 SELinux 会拒绝读 shell_data_file。
-- **`/mnt/ksu0.ko` 是模块加载的实际文件**：`finit_module` 使用它的 fd，其 inode 被 fakemap 覆盖；原始 `/data/local/tmp/kernelsu.ko` 只用于预读数据。
-- **signature gate**：`sig_enforce=1` 时正确 sid=33 也返回 `ENOKEY(126)`，必须先把 `sig_enforce` 清 0；`errno=13` 表示 SELinux 未通过（可能是 fd 的 fsec->sid 不匹配、inode sid 不是 vendor_file、或源域不对）。
-- **源域必须与 fd 打开时的 fsec->sid 相同**：当前只用 SID316 vendor_init 打开 `/mnt/ksu0.ko`，然后必须切回 SID316 调用 finit_module；327/330 对同一 fd 会因 FD__USE/文件读权限失败。
-- **模块挂起**：若模块显示 `Loading`，可看 `stop_at`：
-  - 21 => Live；24/31/104/107/108/109/110/148 => Loading；
-  - `overrides/selinux/rules.c` 当前直接 bypass 整个 `apply_kernelsu_rules()`，但尚未成功把 bypass 版完整加载到 Live；
-  - `/proc/ksu_progress` 仅 root 可读，且 SELinux 对监控子进程可能 EACCES；`ksu_progress` module_param 在 `/sys/module/kernelsu/parameters/` 权限也受限。
-- **重编译模块后必须重新推送 `/data/local/tmp/kernelsu.ko`**，runner 每次 boot 会清 `gl12.out/log`，但不会删 `/data/local/tmp` 文件。
-- **不要直接修改 `repo/lkm/sukisu/out/tree` 手工文件**，`build_lkm.py` 会删除重建；更新 `overrides/` 或 `patches/`。
-- **`stop_at` 是文件 `/data/local/tmp/stop_at`**，写入整数；-1 全量 init，21 在 apply rules 前返回，20 在前 20 步后返回。
-
-## 14. 建议的下一步
-
-### 路线一优先
-
-1. 清理设备 load（硬重启）。
-2. 让 pause hook 在任意 uid0 窗口运行 `/data/local/tmp/cve22555`，确认：
-   - `init_unshare` 跳过不失败；
-   - `setsockopt(IPT_SO_SET_REPLACE)` 是否触发越界写；
-   - 是否发生 kernel oops/panic/reboot，或能观察到 `pwn_target` 的 page-cache 变化（x86 payload 会覆盖前几十字节，可用于验证 pipe write）。
-3. 将 exploit 的 ARM64 结构偏移/堆布局与目标 4.19.81 对齐。
-4. 将最终目标从 `/usr/bin/mount` 改为直接内核写或 Android 可行提权路径，完成 `sig_enforce=0` 与 `inode->i_security->sid=33`，再 `finit_module`。
-
-### 已跑通过的旧路线（备选）
-
-- 用“1 次 ACTUAL + 原版 fullroot + pause 接管”重复 boot，直到 ACTUAL、root、SIGZERO、inode 同 boot 命中；
-- inode 写历史原形状 `stage(V,X)` 曾命中；当前 swapped 形状尚未验证，必要时回退；
-- helper 数量不要无限增大；每次失败留下 spinning 线程会升高 load；建议每 boot 限制总试图 1–4 次，否则直接重启。
-
-## 15. 不要误报
-
-- 当前没有 SukiSU 管理器可用，也没有 `su -c id` 成功；
-- 当前设备不会自动获得 root；
-- `/data/local/tmp` 下文件只是工作产物；
-- 任何 `finit_module` 返回 `-1 errno=126` 仅说明通过了 SELinux 但未通过签名；
-- 模块状态 `Live` 只在 `stop_at` 提前返回的验证中出现过；完整 init 仍然挂起或未验证的 bypass 版；
-- 不要把 `run_stage()==0` 当成写入成功；必须以 BPF 回读或实际行为验证。
-
-## 16. 2026-12-24 接替进展（实测结果）
-
-### 16.1 当前已打通
-
-- SukiSU 模块完整 init 到 `KSTEP(44)`，`/proc/modules` 显示  
-  `kernelsu 417792 1 - Live ... (OE)`。
-- 当前最终模块（已部署到设备 `/data/local/tmp/kernelsu.ko`）：
-  - SHA-256 `19a646fd2f0cca38170cbfb1f7bbf80de024d3f15dffbc9566d93a22380cfb8c`
-  - 大小 396312 bytes
-  - 本地路径 `repo/lkm/sukisu/kernelsu-pd1950-v3.0.0.ko`
-- `ksud` 3.0.0 通过已打通的 tracepoint 驱动 fd 可识别内核：
-  - `/data/local/tmp/ksud debug version` -> `Kernel Version: 30000`
-  - `/data/local/tmp/ksud debug info` -> `version: 30000`, `flags: 0x5`, `uapi_version: 6`, `features: 0x2714`, `lkm: true`, `late_load: true`, `runtime_mode: late-load`
-- 驱动 `KSU_IOCTL_GRANT_ROOT` 已可用（`escape_with_root_profile` 不再挂起）。
-- 已实测得到 uid 0：
-  - `echo id | /data/local/tmp/ksud debug su` -> `uid=0(root) gid=0(root) groups=0(root) context=u:r:shell:s0`
-  - `exec -a su /data/local/tmp/sutool -c id` -> `uid=0(root) gid=0(root) groups=0(root) context=u:r:shell:s0`
-- 已用 init 域 roothelper 将 ksud 复制到 `/data/adb/ksud`（rootagent3），并创建 `/data/adb/ksu/bin/ksud` 等入口（权限受 SELinux 限制，普通 shell 不可遍历 `/data/adb`）。
-- 最终验证记录：`work/final_verification.txt`。
-
-### 16.2 根因与源码修复
-
-1. **原 `apply_kernelsu_rules()` 挂起不是策略表本身的问题**
-   - 用 `ksu_mark_progress()` 写 `stop_at`/`perf_event_paranoid` 逐步定位，完整 init 可达 `KSTEP(44)`。
-   - 初始化日志中 `ksu_syscall_hook_init()` 原先卡在 `sys_call_table` 修补：PD1950 的 `phys_from_virt()` 走 `init_mm` 页表时失败，`stop_machine()` 返回 `-ENODEV`（progress 编码 832）。
-   - 供应商 fixmap 布局与构建头不一致，直接改 `kimage_voffset` 计算物理地址后写 fixmap 会触发异常。
-   - 最终在 `overrides/hook/arm64/syscall_hook.c` 保留 `sys_call_table` 解析但不安装 dispatcher，改为在 `sys_enter` tracepoint 内直接完成必要的 `KSU_INSTALL_MAGIC` reboot 请求处理：
-     - `overrides/hook/syscall_hook_manager.c` 中 `ksu_try_direct_install_fd()` + `ksu_try_direct_install_tw_func()`；
-     - 通过 `task_work_add()` 在返回用户态前调用 `ksu_install_fd()`，把驱动 fd 写到请求的 `int __user *`；
-     - `ksud debug version` / `debug info` / `debug su` 由此可用。
-2. **PD1950 `task_struct` 链表布局与构建头不一致**
-   - 通用 `for_each_process_thread()` / `for_each_thread()` 会沿错误偏移遍历并挂死。
-   - `overrides/hook/tp_marker.c` 改为仅标记 loader 当前任务以及 module 参数 `mark_pids=` 传入的 PID（adbd、zygote64、zygote、sh、ksud）；这些 PID 由 `ksu_handoff.c` 的 `scan_mark_pids()` 从 `/proc/*/comm` 与 `/proc/*/cmdline` 扫描后传入。
-   - `overrides/policy/app_profile.c` 中 `escape_with_root_profile()` 的 `for_each_thread(p,t)` 改为只标记 `current`，解决 `ksud debug su` 在 commit creds 前自旋挂死。
-   - `overrides/policy/allowlist.c` 中 `ksu_get_root_profile()` 对 `allow_shell && uid == SHELL_UID` 直接返回内置 `default_root_profile`，绕过当前模块在 PD1950 上会挂死的 `rcu_read_lock()` 路径。
-   - 内置 root profile 的 SELinux 域改为 `u:r:shell:s0`（live policy 中尚无新建的 `ksu` 类型；`u:r:init:s0`/`vendor_init` 下 exec/写 stdout 受 vendor policy 限制）。因此当前 root 命令上下文为 `u:r:shell:s0`，不是完整 SukiSU 策略中的 `u:r:ksu:s0`。
-3. **direct argv0=`su` 入口**
-   - `overrides/hook/syscall_hook_manager.c` 新增 `ksu_try_direct_elevate_su()`：在 `sys_enter` 看到 `__NR_execve` 且用户 `argv[0] == "su"` 时调用 `escape_with_root_profile()`，随后原始 execve 继续。
-   - 配套的轻量 su 客户端源文件 `work/su_client.c`，编译产物 `work/su`，设备上复制为 `/data/local/tmp/sutool`（路径名不能是 `su`，实测 `/data/local/tmp/su` 的 execve 被 vendor SELinux 拒绝 EPERM）。调用方式：
-
-```sh
-exec -a su /data/local/tmp/sutool -c id
-```
-
-   该命令实际经内核 hook 提权后由 `/system/bin/sh -c` 执行，结果是真实 uid/euid=0。
-4. **其它诊断性改动**
-   - 跳过 `ksu_observer_init()`（`overrides/core/init.c`），因为 vendor fsnotify 结构与构建头不一致。
-   - 内核模块/`ksu_handoff.c`/`tp_marker.c`/`app_profile.c`/`allowlist.c` 仍保留 `ksu_mark_progress()` 与 `msleep()` 诊断/进度检查代码；它会在加载时改写 `perf_event_paranoid` 为进度码（当前最终态为 44/910 等），不是生产清理版。
-   - `ksud debug su` 在 `u:r:shell:s0` 下可以正常输出并执行 stdin 命令；在 `u:r:init:s0` 下被 vendor SELinux 阻止向 shell 管道输出（旧实验），最终已改回 `shell` 域。
-
-### 16.3 仍未完成 / 不要误报
-
-- **标准 `su -c id` 仍不可用**：没有安装内核对 `/system/bin/su` → `/data/adb/ksud` 的 `sucompat` dispatcher（`sys_call_table` 修补未落地），`/system/bin/su` 也不存在；`/data/local/tmp/su` 路径被 vendor SELinux 拒绝执行（用 `exec -a notsu /data/local/tmp/su -c id` 仍返回 `Operation not permitted`，确认与 argv0 hook 无关；同一份二进制只要路径名为 `sutool` 就能执行）。
-- 当前能返回 uid 0 的等价入口是：
-  - `echo 'id' | /data/local/tmp/ksud debug su`
-  - `exec -a su /data/local/tmp/sutool -c id`
-  它们使用 KernelSU 驱动 `GRANT_ROOT` / 内核 `escape_with_root_profile()`，但不是完整 SukiSU sucompat 的 `/system/bin/su` 路径。
-- **SukiSU 管理器 UI 启动仍 SIGABRT**（`Fatal signal 6`，进程在启动后立即 abort）；即使 `/data/adb/ksud` 已安装仍未解决。因此“管理器可识别内核”的 UI 部分未完成。
-- `apply_kernelsu_rules()` 仍是 bypass，没有向 live SELinux policy 注入 `ksu`/`ksu_file` 类型和规则；当前 root shell 无法访问 `/data/adb`，且不具备 `u:r:ksu:s0` 域。
-- 设备每次 reboot 后需要重新执行 exploit runner 装载模块；`/data/adb/ksud` 等文件不会持久化（重启会因系统机制重新初始化 /data/adb，且当前最终模块下 root 上下文为 shell 域，不能再次写入 /data/adb）。
-- `sutool` 只存在于 `/data/local/tmp`，不是 `$PATH` 中的 `su`。
-
-### 16.4 当前设备状态（最终验证时）
-
-- `/proc/modules`: `kernelsu 417792 1 - Live 0x0000000000000000 (OE)`
-- SELinux: Enforcing
-- 模块：`repo/lkm/sukisu/kernelsu-pd1950-v3.0.0.ko` SHA-256 `19a646fd2f0cca38170cbfb1f7bbf80de024d3f15dffbc9566d93a22380cfb8c`
-- 接管库：`repo/build/ksu_handoff.so` SHA-256 `bcc93b035160e9da6126bf3be5596c2c8aec40f850b2f0e1ce685045abeb18e4`
-- 自动重试：`python -u -X utf8 work/probe_runner.py 6 300`
-- `stop_at` 建议保持 44（完整 init 返回 0，进 Live）。
-
-## 17. 2026-12-24 17:49–18:43 manager-appid / setresuid 路径尝试（重要否定结果）
-
-本节记录按用户提出的“manager appid + setresuid + GRANT_ROOT 得到 ksu 域”短路径做的实测。结论：**该路径在当前 PD1950 镜像上无法按原样走通，且不是只在最后一步失败：manager appid 未设置、shell 域 root 无法 setresuid、live policy 无 ksu 类型，三个前置条件都不成立。**
-
-### 17.1 manager appid 的运行时地址与值
-
-为读取该变量，临时在 `overrides/core/init.c` 的 `KSTEP(44)` 后插入诊断代码：把 `&ksu_manager_appid` 的高 32 位、低 32 位、当前值先后写入 `perf_event_paranoid`（即 `ksu_mark_progress` 的 trace 地址），每段 `msleep(1800)`，由 `probe_runner.py` 轮询 `/proc/sys/kernel/perf_event_paranoid` 记录。
-
-- 诊断模块：`work/kernelsu_appidtrace.ko`，SHA-256 `f475f2cb8b75c4345a837bcd3adab97d9f18159699e57129911017a48dd91eda`（396896 bytes；这是插桩构建，不是最终交付模块）
-- 日志：`work/probe_appidtrace.log`
-- 该 boot 的模块符号表显示：`ksu_manager_appid` 位于 `.data`，模块内符号偏移 `0xb0`（`llvm-nm -n`）。
-- trace 实测原始值（18:01:24–18:01:30）：
-  - 高 32 位：`PROGRESS=-111` → `0xffffff91`
-  - 低 32 位：`PROGRESS=796205232` → `0x2f7520b0`
-  - 当前值：`PROGRESS=-1`（`0xffffffff`，即 `KSU_INVALID_APPID`）
-- 因此该 boot 运行时地址为 **`0xffffff912f7520b0`**，值为 **-1**。模块每次重新加载/重启后地址会随模块布局和 KASLR 变化，不应把该地址当成永久固定值；符号偏移 `0xb0`（相对 `.data`）和值 `-1` 才是关键。
-
-后续在另一诊断构建中强制把未设置的 `ksu_manager_appid` 改成 manager 包 UID `10236`（`dumpsys package com.sukisu.nova` 实测 `userId=10236`），再次 trace 得到该构建 boot 的地址 `0xffffffa75d8270b0`、值 `10236`（日志 `work/probe_pathtest_su.log`，18:34:48–18:34:51）。这证明读取/回填链路本身有效，原值确实为 -1，而不是读取错误。
-
-原值 -1 的含义：模块 init 中 `track_throne(false)` 没有把 `com.sukisu.nova` 的 UID 写入 `ksu_manager_appid`。这与 `ksu_cred`/`ksu` SELinux 类型缺失、以及当前 init 路径上 manager 跟踪不可用相一致。
-
-### 17.2 shell 域 root 进程 setresuid：EPERM
-
-测试程序：`work/ksu_grant_test.c`，设备上 `/data/local/tmp/ksu_grant_test`。它用当前已知可用模块的 `exec -a su /data/local/tmp/ksu_grant_test <uid>` 启动，启动后日志在 `/data/local/tmp/ksu_grant_test.log`。
-
-- 启动后：`uid=0 euid=0 gid=0 egid=0 ctx=[u:r:shell:s0]`
-- `setresuid(10236,10236,10236)` → `ret=-1 errno=1 (EPERM)`
-- 紧接着 `getuid/euid` 仍为 `0`，上下文仍为 `u:r:shell:s0`
-- 对照 `setresuid(2000,2000,2000)` 同样 `ret=-1 errno=1`
-- 说明在当前 shell 域下，即使 `CapEff=0000003fffffffff`，`setresuid` 仍被拒绝；这不是我们预期的“能成功切到 manager uid”。最合理解释是 shell 域没有 `CAP_SETUID` 的 SELinux capability 许可（`security_capable` 走 `cred_has_capability`，policy 中未见 shell 域 capability setuid 允许）；未取得 avc denial 行，但两次 syscall 的 EPERM 是实测结果。
-
-因此用户路径的第 2 步（确认 getuid 返回目标 appid）在当前模块 + shell 域下**未成功**，无法继续在同一进程用 manager uid 访问驱动。
-
-### 17.3 尝试绕过 setresuid 前置条件的诊断（均未得到可用 ksu shell）
-
-1. **把默认 root profile 临时改成 `u:r:init:s0` / `u:r:su:s0`**
-   - 模块能加载到 Live，但 `/data/local/tmp/ksu_grant_test` 在这些域下通过 argv0=su 无法正常执行并产生新日志（`/data/local/tmp/su_init_test` 被创建为 0 字节）；无法用这些域完成 setresuid + reboot magic + ioctl 测试。
-   - 这些诊断模块仅保存在 `work/`，最终交付模块已恢复原值。
-
-2. **尝试临时 permissive（在 init tail 调用 `setenforce(false)`）**
-   - 该诊断模块构建后在 KSTEP44 之后设备掉线/重启（`probe_pathtest_perm.log`），此方向不稳定，已放弃。**不要把这个改动留在最终模块。**
-
-3. **尝试重新开启 `apply_kernelsu_rules()`，看能否产生 ksu 类型**
-   - 去掉 `overrides/selinux/rules.c` 的 bypass 后，fine trace 停 `PROGRESS=152`：即已到 `db = &rcu_dereference(selinux_state.ss)->policydb;` 之后、`ksu_type(db, KERNEL_SU_DOMAIN, "domain")` 内，在 `RSTEP(101)` 之前不返回（`work/probe_rules_fine.log`）。
-   - 进一步尝试把构建用 SELinux 头文件换成 `work/vivo-src/security/selinux` 的目标版本（`op8-src` 的 `struct selinux_ss`/`struct policydb` 与 vivo 目标头文件有差异：目标 `services.h` 的 `sidtab` 是指针、目标 policydb 多 `android_netlink_route`）后模块在 init 早期使设备掉线/重启（`work/probe_vivo_headers.log`）；该尝试已回滚，`work/op8-src/security/selinux` 已从 `work/op8-src-selinux-backup` 恢复。
-   - 结论：live policy 仍然没有 `(type ksu)` / `(type ksu_file)`（对 `work/plat_sepolicy.cil`、`work/vendor_sepolicy.cil` 搜索无结果；仅存在既有的 `(type su)`）。因此 `setup_selinux("u:r:ksu:s0")` 的 `security_secctx_to_secid` 必然失败，当前任何 profile 都不可能把 `cred->security` 的 SID 变成 `u:r:ksu:s0`。
-
-4. **强制 manager appid 的诊断构建**
-   - `work/kernelsu_path_test.ko` / `work/kernelsu_pathtest_su.ko` 中临时把 `ksu_manager_appid` 设为 `10236`，并在 `escape_with_root_profile()` 里当 `cred->uid.val == 10236` 时把 profile 域设为 `u:r:ksu:s0`；这些改动只用于定位，已从源文件删除。
-   - 由于 17.2 的 setresuid EPERM，未能让该进程以 manager uid 调用 `KSU_IOCTL_GRANT_ROOT`；因此没有观察到 `sid_is_ksu=1`，也没有进入“fork 子进程并驻留”的成功分支。这个分支代码在 `ksu_grant_test.c` 中已实现，只有 `strstr(ctx, "u:r:ksu:s0")` 成立才会 fork 并 exec `/system/bin/sh`；本次未触发。
-
-### 17.4 当前恢复状态（18:43 验证）
-
-- 已恢复 `overrides/selinux/rules.c` 的 bypass、`overrides/policy/allowlist.c` 默认域 `u:r:shell:s0`、`overrides/policy/app_profile.c` 非实验版本；删除 init 中强制 appid、setenforce、appid trace 调试段。
-- 重建产物回到已知可用的最终模块：
-  - `repo/lkm/sukisu/kernelsu-pd1950-v3.0.0.ko`
-  - SHA-256 `19a646fd2f0cca38170cbfb1f7bbf80de024d3f15dffbc9566d93a22380cfb8c`
-  - 396312 bytes
-- 设备已通过 `probe_runner.py` 重新加载到 Live：`kernelsu 417792 1 - Live ... (OE)`；`stop_at=44`；`exec -a su /data/local/tmp/sutool -c id` 仍返回 `uid=0(root) ... context=u:r:shell:s0`。
-- 相关实验模块/日志保存于 `work/`（`kernelsu_appidtrace.ko`、`kernelsu_path_test.ko`、`kernelsu_pathtest_su.ko`、`kernelsu_pathtest_perm.ko`、`probe_appidtrace.log`、`probe_pathtest.log`、`probe_pathtest_su.log`、`probe_pathtest_perm.log`、`probe_rules_fine.log` 等）。
-
-### 17.5 对该路径的结论
-
-按用户原步骤逐项对照：
-
-1. 读 `ksu_manager_appid`：**可以读**，本次读到符号地址 `0xffffff912f7520b0`（该 boot）= `.data+0xb0`，值 **-1**（未设置）。模块重启后地址会变化。
-2. shell 域 root 进程 `setresuid(10236)`：**失败**，`EPERM`，`getuid()` 仍为 `0`。
-3. 因此无法以 manager uid 发起 `reboot(0xDEADBEEF,...)` + `KSU_IOCTL_GRANT_ROOT` 的 manager 路径（虽然 driver fd + GRANT_ROOT 在普通 shell 域 root 下之前可工作）。
-4. `u:r:ksu:s0` **没有**成为当前 SID；live policy 中无 `ksu` 类型。故未 fork ksu 域子进程，也未得到非 shell 域的可执行 root shell。
-
-要让此路径成立，至少需要先：让 `track_throne` 成功设置 `ksu_manager_appid=10236`（或等价动态 manager 注册），并让发起 `setresuid` 的 root 进程处于拥有 `CAP_SETUID` SELinux 许可的域，或者改用不依赖 SELinux capability 检查的内核 cred 切换方式；同时必须解决 `u:r:ksu:s0` 类型的策略注入，否则 `setup_selinux` 不会把 SID 切到 ksu。
-
-## 18. 2026-12-24 18:45–18:58 进一步策略注入诊断（保持原最终模块）
-
-为确认 `u:r:ksu:s0` 是否可能通过修复 `apply_kernelsu_rules()` 得到，做了两组额外诊断，均未成功，已回滚：
-
-1. 仅选择性替换目标策略布局相关头文件：`ss/services.h`、`ss/policydb.h`、`ss/sidtab.h`、`ss/context.h`、`ss/mls.h`（保留原 `include/objsec.h`、`include/security.h` 等），仍保留 bypass 关闭后的规则代码与 `RSTEP(151/152)`：
-   - 模块能加载到 `Loading`，但在进入 `apply_kernelsu_rules()` 后停在 `PROGRESS=100`（日志 `work/probe_sel_policy.log`）；此时仍带有 `rcu_read_lock()`，未到 `RSTEP(151)`。
-   - 去掉 `rcu_read_lock()` 后（`work/probe_sel_policy_norcu.log`），模块在 KSTEP21 之后设备掉线并由 runner 重启（18:51:56 后设备消失，18:52:32 重新出现），未取得 `u:r:ksu:s0` 或 `ksu_file`。
-   - 诊断模块：`work/kernelsu_sel_policy.ko`（SHA-256 `ec4fbb08d7b554184e03a1c2cf0062b905a4b28e49a1fc24147231fcaf0d12b4`）、`work/kernelsu_sel_policy_norcu.ko`（SHA-256 `052a25c91ddeb60378648e1911b746ef5b6787261c023f4eef912112044611ab`）。
-2. 已将 `work/op8-src/security/selinux` 从 `work/op8-src-selinux-backup` 完整恢复，并恢复 `overrides/selinux/rules.c` 的 bypass 与 `rcu_read_lock/rcu_read_unlock`。重建得到与第 16 节一致的最终模块：
-   - `repo/lkm/sukisu/kernelsu-pd1950-v3.0.0.ko`
-   - SHA-256 `19a646fd2f0cca38170cbfb1f7bbf80de024d3f15dffbc9566d93a22380cfb8c`
-   - 396312 bytes
-3. 18:58 设备重新通过 runner 加载到 Live（`work/probe_restore_live2.log`）：`kernelsu 417792 1 - Live ... (OE)`，`Enforcing`，`exec -a su /data/local/tmp/sutool -c id` 返回 `uid=0(root) ... context=u:r:shell:s0`。
-
-结论不变：**完整 SELinux 规则注入仍未解决，`u:r:ksu:s0` 类型仍未产生；当前只能保留已验证的 shell 域 root 路径。** 任何进一步的策略布局修复都需要重新确认目标内核实际的 `selinux_ss`/`policydb` 运行时布局，不能在当前证据下声称已解决。
+成功判据是 `uid=0(root) gid=0(root) groups=0(root) context=u:r:shell:s0`，不是只看到模块 `Live`。
+
+### 10.3 设备/构建排障
+
+- `adb` 混用会造成 `protocol fault` / server 冲突；始终用 `D:\adb\adb.exe`。
+- 设备掉线后等 1–3 分钟，必要时 `adb kill-server; adb start-server`，并确认 `getprop sys.boot_completed` 为 1；不要在一次失败后立即重复启动多个 GhostLock 实例。
+- 清理残留设备进程可 reboot（会清掉 GhostLock 留下的线程/模块）。
+- 重建模块前确认 `work/op8-src/security/selinux` 与 `work/op8-src-selinux-backup` 一致，`overrides/selinux/rules.c` 有 bypass 仅当需要恢复最终稳定版；构建产物哈希应回到 `19a646fd...`。
+- 若脚本提示本地/设备端哈希不匹配，重新从仓库 payload 部署；不要用 `work/` 中诊断模块替代 `bin/` payload。
+- `ksud` 不在 PATH 里，用 `/data/local/tmp/ksud` 全路径；`sutool` 也只在 `/data/local/tmp`。
+
+## 11. 继续推进的下一步（可选）
+
+1. **先让字面 `su` 路径可用**：在 `sys_enter` tracepoint 里对 `__NR_execve` 的 `/system/bin/su` 路径做用户态重定向到已有 sutool（不改 system 分区）；这只需修改模块/用户入口，不改 `/system`。
+2. **修 live SELinux 策略注入**：需要针对 PD1950 真实 `selinux_ss`/`policydb` 布局做最小 `ksu` 类型注入，而不是当前 bypass；成功后 `setup_selinux("u:r:ksu:s0")` 才能让 root profile 真正进入 `u:r:ksu:s0`，并改善 `/data/adb` 访问。
+3. **管理器 SIGABRT 可观测性**：制作 debuggable APK/用 gdbserver 或日志分段打点，定位启动期 native abort；不要在没有调用栈时猜测原因。
+4. **不依赖策略注入的内核侧方案**：在模块内核侧用页属性/text-poke 接口修复 `sys_call_table` dispatcher，但这必须验证 `set_memory_rw`/`text_poke` 在目标内核上的可用性；之前 fixmap 和裸物理写路线已失败，不要复用。
+
+任何下一步都应保留本文件的明确边界：当前成果是 **shell 域 root**，不是 `u:r:ksu:s0`；没有把字面 `su -c id` 或 SukiSU 管理器 UI 当成已完成。
+
+## 12. 最终不要误报清单
+
+- 不声称 `/system/bin/su -c id` 可用（不存在且 dispatcher 未装）。
+- 不声称 SukiSU 管理器 UI 可识别内核（仍 SIGABRT）。
+- 不声称 `u:r:ksu:s0` 已获得（`setselinux` 没有 ksu 类型，root profile 是 `u:r:shell:s0`）。
+- 不声称 `apply_kernelsu_rules()` 已生效（仍是 diagnostic bypass）。
+- 不声称 `ksu_manager_appid` 已注册（实测 -1；强制 10236 也未通过 setresuid 路径）。
+- 不声称 `/data/adb` 下文件持久可用（shell 域不可访问，重启后需重跑）。
+- 不把 `ksu_mark_progress` 写出的 `perf_event_paranoid` 值当作真实系统配置。
+- 不把历史 `work/kernelsu_*diagnostic*.ko`、`kernelsu-alioth-*` 模块或旧 `ksu_handoff` 产物作为最终 payload；最终 payload 哈希见第 3 节。
+- 不声称进行过 devinfo 读取或刷写；当前 shell 域 root 对 `/dev/block/by-name/devinfo` 即使 open 也被 SELinux `EACCES` 拒绝。
