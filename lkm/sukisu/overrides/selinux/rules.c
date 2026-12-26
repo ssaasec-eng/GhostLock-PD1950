@@ -515,6 +515,7 @@ static int apply_one_sepolicy_cmd(struct policydb *db, const struct sepol_data *
 
 int handle_sepolicy(void __user *user_data, u64 data_len)
 {
+    ksu_mark_progress(960);
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 7, 0)
     struct selinux_policy *pol, *old_pol;
 #endif
@@ -542,6 +543,7 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
         ret = -EFAULT;
         goto out_free;
     }
+    ksu_mark_progress(961);
 
     if (!getenforce()) {
         pr_info("SELinux permissive or disabled when handle policy!\n");
@@ -560,8 +562,11 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
     db = &pol->policydb;
 #else
     /* 4.19: run the batch against the live policydb in place */
+    ksu_mark_progress(962);
     rcu_read_lock();
+    ksu_mark_progress(963);
     db = &rcu_dereference(selinux_state.ss)->policydb;
+    ksu_mark_progress(964);
 #endif
 
     cursor.cur = payload;
@@ -571,6 +576,7 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
     success_cmd_count = 0;
     cmd_index = 0;
     while (cursor.cur < cursor.end) {
+        ksu_mark_progress(965);
         struct sepol_data header;
         const char *args[KSU_SEPOLICY_MAX_ARGS] = { 0 };
         int expected_argc;
@@ -597,7 +603,9 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
             }
         }
 
+        ksu_mark_progress(966);
         ret = apply_one_sepolicy_cmd(db, &header, args);
+        ksu_mark_progress(967);
         if (ret < 0) {
             pr_err("sepol: cmd #%u failed, cmd=%u subcmd=%u.\n", cmd_index, header.cmd, header.subcmd);
         } else {
@@ -606,6 +614,7 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
         cmd_index++;
     }
 
+    ksu_mark_progress(968);
     ret = success_cmd_count;
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 7, 0)
     pol->latest_granting = old_pol->latest_granting + 1;
@@ -629,11 +638,15 @@ out_unlock:
 out_drop_new_policy:
     /* edited in place: a failed batch cannot be rolled back */
 out_unlock:
+    ksu_mark_progress(969);
     rcu_read_unlock();
+    ksu_mark_progress(970);
     reset_avc_cache(0);
+    ksu_mark_progress(971);
 #endif
 out_free:
     kvfree(payload);
+    ksu_mark_progress(972);
 
     return ret;
 }

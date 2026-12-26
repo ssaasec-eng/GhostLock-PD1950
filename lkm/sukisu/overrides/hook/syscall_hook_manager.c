@@ -22,6 +22,7 @@
 #include "supercall/supercall.h"
 #include "util.h"
 #include "policy/app_profile.h"
+#include "policy/allowlist.h"
 #include <linux/task_work.h>
 #include <linux/delay.h>
 extern void ksu_mark_progress(int n);
@@ -134,9 +135,17 @@ static void ksu_try_direct_elevate_su(struct pt_regs *regs, long id)
 {
     const char __user *const __user *argv;
     const char __user *a0 = NULL;
-    char name[16];
+    const char __user *filename;
+    static const char ksu_path[] = "/data/adb/ksud";
+    char name[32];
+    char fpath[32];
+    size_t nlen;
+    int by_arg0;
 
     if (id != __NR_execve)
+        return;
+    /* Only authorized UIDs may use the direct-elevate fallback. */
+    if (!ksu_is_allow_uid_for_current(current_uid().val))
         return;
     argv = (const char __user *const __user *)PT_REGS_PARM2(regs);
     if (!argv)
@@ -146,10 +155,33 @@ static void ksu_try_direct_elevate_su(struct pt_regs *regs, long id)
     memset(name, 0, sizeof(name));
     if (strncpy_from_user(name, a0, sizeof(name) - 1) <= 0)
         return;
-    if (strcmp(name, "su") != 0)
+    nlen = strlen(name);
+    by_arg0 = strcmp(name, "su") == 0 ||
+              (nlen >= 3 && strcmp(name + nlen - 3, "/su") == 0);
+
+    /*
+     * PD1950: sys_call_table dispatch is unavailable, so the normal
+     * sucompat execve hook never runs.  "/system/bin/su" does not exist on
+     * this system.  Redirect it to the installed ksud dispatcher before the
+     * pathname lookup; the same tracepoint elevates the caller to the KSU
+     * root profile so ksud and the launched shell stay in u:r:ksu:s0.
+     * The replacement string has the same length as "/system/bin/su".
+     */
+    filename = (const char __user *)PT_REGS_SYSCALL_PARM1(regs);
+    memset(fpath, 0, sizeof(fpath));
+    if (filename && strncpy_from_user(fpath, filename, sizeof(fpath) - 1) <= 0)
+        fpath[0] = 0;
+    if (!by_arg0 && strcmp(fpath, "/system/bin/su") != 0)
         return;
     if (current_euid().val != 0)
         escape_with_root_profile();
+    if (strcmp(fpath, "/system/bin/su") == 0 && current_euid().val == 0) {
+        char __user *scratch = (char __user *)((PT_REGS_SP(regs) - 0x100UL) & ~0xfUL);
+        if (copy_to_user(scratch, ksu_path, sizeof(ksu_path)))
+            pr_warn("sucompat tracepoint: failed to rewrite su path\n");
+        else
+            PT_REGS_SYSCALL_PARM1(regs) = (unsigned long)scratch;
+    }
 }
 
 // sys_enter handler: redirect hooked syscalls to the dispatcher

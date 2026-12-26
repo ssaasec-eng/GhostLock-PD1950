@@ -1,0 +1,2 @@
+#!/system/bin/sh
+exec -a su /data/local/tmp/ksud "$@"

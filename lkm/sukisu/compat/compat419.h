@@ -133,6 +133,56 @@ long strncpy_from_user_nofault(char *dst, const void __user *src, long count);
 /* strscpy_pad() is provided by compat/shims419.c on 4.19. */
 ssize_t strscpy_pad(char *dest, const char *src, size_t count);
 
+/*
+ * PD1950: 4.19 does not export these SELinux helpers.  shims419.c forwards to
+ * the real kernel addresses resolved by kallsyms_lookup_name().  If the module
+ * itself defines a global with the same name, kallsyms can resolve that wrapper
+ * and the wrapper tail-calls itself forever (observed as a runnable task stuck
+ * in ebitmap_set_bit from add_type).  Give every wrapper a unique module-side
+ * name; the lookup strings in shims419.c still name the original kernel
+ * symbols.
+ */
+#define avtab_alloc ksu_shim_avtab_alloc
+#define avtab_destroy ksu_shim_avtab_destroy
+#define avtab_insert_nonunique ksu_shim_avtab_insert_nonunique
+#define avtab_search_node ksu_shim_avtab_search_node
+#define avtab_search_node_next ksu_shim_avtab_search_node_next
+#define ebitmap_get_bit ksu_shim_ebitmap_get_bit
+#define ebitmap_set_bit ksu_shim_ebitmap_set_bit
+#define hashtab_insert ksu_shim_hashtab_insert
+#define hashtab_search ksu_shim_hashtab_search
+#define avc_ss_reset ksu_shim_avc_ss_reset
+#define selnl_notify_policyload ksu_shim_selnl_notify_policyload
+#define selinux_status_update_policyload ksu_shim_selinux_status_update_policyload
+#define __flush_dcache_area ksu_shim___flush_dcache_area
+
+struct avtab;
+struct avtab_key;
+struct avtab_datum;
+struct avtab_node;
+struct ebitmap;
+struct hashtab;
+struct selinux_avc;
+struct selinux_state;
+
+int ksu_shim_avtab_alloc(struct avtab *h, u32 nr);
+void ksu_shim_avtab_destroy(struct avtab *h);
+struct avtab_node *ksu_shim_avtab_insert_nonunique(struct avtab *h,
+						   struct avtab_key *key,
+						   struct avtab_datum *datum);
+struct avtab_node *ksu_shim_avtab_search_node(struct avtab *h,
+					      struct avtab_key *key);
+struct avtab_node *ksu_shim_avtab_search_node_next(struct avtab_node *node,
+						   int specified);
+int ksu_shim_ebitmap_get_bit(struct ebitmap *e, unsigned long bit);
+int ksu_shim_ebitmap_set_bit(struct ebitmap *e, unsigned long bit, int value);
+int ksu_shim_hashtab_insert(struct hashtab *h, void *k, void *d);
+void *ksu_shim_hashtab_search(struct hashtab *h, const void *k);
+int ksu_shim_avc_ss_reset(struct selinux_avc *avc, u32 seqno);
+void ksu_shim_selnl_notify_policyload(u32 seqno);
+void ksu_shim_selinux_status_update_policyload(struct selinux_state *state, int seqno);
+void ksu_shim___flush_dcache_area(void *addr, size_t len);
+
 #include "task_compat.h"
 
 #endif /* KSU_COMPAT419_H */

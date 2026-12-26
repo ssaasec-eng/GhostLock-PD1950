@@ -52,7 +52,7 @@ static void __init init_default_profiles()
     default_root_profile.namespaces = KSU_NS_INHERITED;
     /* PD1950: the live policy has no ksu type while rule application is
      * bypassed; use the existing unconfined init domain for the root shell. */
-    strcpy(default_root_profile.selinux_domain, "u:r:shell:s0");
+    strcpy(default_root_profile.selinux_domain, "u:r:ksu:s0");
 
     // This means that we will umount modules by default!
     default_non_root_profile.umount_modules = true;

@@ -283,10 +283,73 @@ int ebitmap_get_bit(struct ebitmap *e, unsigned long bit)
 	return p_ebitmap_get_bit ? p_ebitmap_get_bit(e, bit) : 0;
 }
 
+/*
+ * PD1950: this production kernel has no kallsyms entry for ebitmap_set_bit
+ * (the other ebitmap helpers are present).  Provide the Linux 4.19 algorithm
+ * directly so type insertion can populate permissive/type-attribute maps.
+ */
 int ebitmap_set_bit(struct ebitmap *e, unsigned long bit, int value)
 {
-	RESOLVE_FN(p_ebitmap_set_bit, "ebitmap_set_bit");
-	return p_ebitmap_set_bit ? p_ebitmap_set_bit(e, bit, value) : -ENOSYS;
+	struct ebitmap_node *n, *prev, *new_node;
+	static struct kmem_cache *node_cache;
+
+	if (!node_cache) {
+		struct kmem_cache **slot = (struct kmem_cache **)ksu_kln("ebitmap_node_cachep");
+		if (slot)
+			node_cache = *slot;
+	}
+	if (!node_cache)
+		return -ENOSYS;
+
+	prev = NULL;
+	n = e->node;
+	while (n && n->startbit <= bit) {
+		if ((n->startbit + EBITMAP_SIZE) > bit) {
+			if (value) {
+				ebitmap_node_set_bit(n, bit);
+			} else {
+				unsigned int s;
+
+				ebitmap_node_clr_bit(n, bit);
+				s = find_first_bit(n->maps, EBITMAP_SIZE);
+				if (s < EBITMAP_SIZE)
+					return 0;
+				if (!n->next) {
+					if (prev)
+						e->highbit = prev->startbit + EBITMAP_SIZE;
+					else
+						e->highbit = 0;
+				}
+				if (prev)
+					prev->next = n->next;
+				else
+					e->node = n->next;
+				kmem_cache_free(node_cache, n);
+			}
+			return 0;
+		}
+		prev = n;
+		n = n->next;
+	}
+
+	if (!value)
+		return 0;
+
+	new_node = kmem_cache_zalloc(node_cache, GFP_ATOMIC);
+	if (!new_node)
+		return -ENOMEM;
+	new_node->startbit = bit - (bit % EBITMAP_SIZE);
+	ebitmap_node_set_bit(new_node, bit);
+	if (!n)
+		e->highbit = new_node->startbit + EBITMAP_SIZE;
+	if (prev) {
+		new_node->next = prev->next;
+		prev->next = new_node;
+	} else {
+		new_node->next = e->node;
+		e->node = new_node;
+	}
+	return 0;
 }
 
 int hashtab_insert(struct hashtab *h, void *k, void *d)
@@ -635,12 +698,19 @@ long strncpy_from_user_nofault(char *dst, const void __user *src, long count)
 /* arm64 4.19 defines these out-of-line but does not EXPORT_SYMBOL them.  The
  * compiler emits direct calls from the generic RCU/cacheflush inlines, so
  * provide local definitions that forward to the resolved kernel addresses. */
-static void (*p___rcu_read_lock)(void);
+/*
+ * PD1950 PREEMPT_RCU read-side entry.  The kernel exports
+ * __rcu_read_unlock but not __rcu_read_lock; defining the latter in the
+ * module used to recurse through kallsyms_lookup_name into this very
+ * function.  Match Linux 4.19 tree_plugin.h with the recovered PD1950
+ * task_struct layout (compiled field 0x4c8 minus the vendor 0x40-byte
+ * shift observed for pid/tgid/real_parent/comm).
+ */
 void __rcu_read_lock(void)
 {
-	RESOLVE_FN(p___rcu_read_lock, "__rcu_read_lock");
-	if (p___rcu_read_lock)
-		p___rcu_read_lock();
+	int *nesting = (int *)((char *)current + 0x488);
+	(*nesting)++;
+	barrier();
 }
 
 static void (*p___flush_dcache_area)(void *, size_t);
